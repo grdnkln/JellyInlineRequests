@@ -29,6 +29,7 @@ CACHE_SECONDS = 20
 HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+    "content-encoding",
 }
 
 
@@ -75,7 +76,7 @@ class App:
 
     async def jellyfin(self, request, method=None, path=None, data=None):
         url = self.settings["jellyfin"] + (path or request.path_qs)
-        headers = {}
+        headers = {"Accept-Encoding": "identity"}
         auth = _auth_header(request)
         if auth:
             headers["Authorization"] = auth
