@@ -164,7 +164,10 @@ def test_search_adds_missing_titles_only(gate_file, tmp_path):
     async def body():
         client = await open_client(gate_file, tmp_path)
         try:
-            resp = await client.get("/Items?searchTerm=missing&IncludeItemTypes=Movie,Series&Recursive=true", headers=AUTH)
+            resp = await client.get(
+                "/Items?searchTerm=missing&IncludeItemTypes=Movie&IncludeItemTypes=Series&IncludeItemTypes=BoxSet&Recursive=true",
+                headers=AUTH,
+            )
             assert resp.status == 200
             payload = await resp.json()
             names = [item["Name"] for item in payload["Items"]]
@@ -312,6 +315,22 @@ def test_dry_run_sends_nothing(gate_file, tmp_path):
             resp = await client.get(f"/Videos/{MOVIE}/stream.mp4", headers=AUTH)
             assert resp.status == 200
             assert client.session_fake.requests == []
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_ancestors_returns_a_list(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            resp = await client.get(f"/Items/{MOVIE}/Ancestors", headers=AUTH)
+            assert resp.status == 200
+            assert await resp.json() == []
+            detail = await client.get(f"/Items/{MOVIE}", headers=AUTH)
+            payload = await detail.json()
+            assert payload["People"] == []
+            assert payload["MediaSources"] == []
         finally:
             await client.close()
     run(body())

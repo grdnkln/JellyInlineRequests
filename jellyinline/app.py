@@ -34,7 +34,27 @@ HOP = {
 
 
 def _query(request):
-    return {k.lower(): v for k, v in request.query.items()}
+    """Last value wins, except repeated item-type filters are joined.
+
+    The web client sends IncludeItemTypes once per type. Keeping only the
+    last value would hide Movie and Series and drop every request stub.
+    """
+    query = {}
+    types = []
+    excluded = []
+    for key, value in request.query.items():
+        lowered = key.lower()
+        if lowered == "includeitemtypes":
+            types.append(value)
+        elif lowered == "excludeitemtypes":
+            excluded.append(value)
+        else:
+            query[lowered] = value
+    if types:
+        query["includeitemtypes"] = ",".join(types)
+    if excluded:
+        query["excludeitemtypes"] = ",".join(excluded)
+    return query
 
 
 def _token(request):
@@ -263,6 +283,18 @@ def base_dto(item_id, name, item_type, server_id, details=None):
         "PremiereDate": details.get("releaseDate") or details.get("firstAirDate"),
         "CommunityRating": details.get("voteAverage"),
         "LocationType": "FileSystem",
+        "People": [],
+        "Genres": [],
+        "GenreItems": [],
+        "Studios": [],
+        "Taglines": [],
+        "Tags": [],
+        "RemoteTrailers": [],
+        "ExternalUrls": [],
+        "MediaSources": [],
+        "MediaStreams": [],
+        "Chapters": [],
+        "LockedFields": [],
     }
     return dto
 
@@ -781,9 +813,14 @@ async def dispatch(request):
 
     # Detail-page extras that would otherwise 404 and bounce some clients back.
     if request.method == "GET" and any(ids.is_fake(part) for part in parts):
+        # These Jellyfin routes return a bare array. An object makes the
+        # web client throw "find is not a function" and abandon the page.
         if lower_parts[-1] in {
-            "similar", "thememedia", "collections", "ancestors", "intros",
-            "specialfeatures", "localtrailers", "additionalparts", "mediasegments",
+            "ancestors", "specialfeatures", "localtrailers", "additionalparts",
+        }:
+            return web.json_response([])
+        if lower_parts[-1] in {
+            "similar", "thememedia", "collections", "intros", "mediasegments",
         } or lower.startswith("/mediasegments/"):
             return await empty_list(app, request)
         if lower_parts[0] in {"userplayeditems", "userfavoriteitems"}:
