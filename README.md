@@ -1,1 +1,33 @@
 # JellyInlineRequests
+
+Puts titles that are not in the Jellyfin library into search results, and turns Play into a Seerr request.
+
+The service sits behind Traefik. Search requests, and any request whose path or item id contains a stub id, go here. Everything else goes straight to Jellyfin.
+
+A stub id starts with `a11e5ee7`. The rest of the id is the kind, the season, and the TMDB id, so the shim does not keep a database.
+
+## Play
+
+Opening a stub does not create a request. The request is sent when the client fetches the video. The response is a short MP4 with the title and the Seerr status.
+
+- Movies: Play requests the movie.
+- Shows: each season contains one item, `Request Season N`. Play requests that season.
+- A user with no Seerr account is imported on that first Play.
+- If the disk gate is closed, Play sends nothing.
+
+## Environment
+
+| Variable | Meaning |
+| --- | --- |
+| `JELLYFIN_URL` | Jellyfin base URL on the Docker network |
+| `SEERR_URL` | Seerr base URL |
+| `SEERR_API_KEY` | Seerr API key |
+| `GATE_FILE` | Path to `seerr-gate.yml` |
+| `REQUEST_DRY_RUN` | `1` shows the status video and sends nothing |
+| `CACHE_DIR` | Where generated videos are stored |
+
+## Tests
+
+```
+python -m pytest
+```

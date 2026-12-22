@@ -1,0 +1,829 @@
+"""Proxy Jellyfin search and serve request stubs for missing titles."""
+
+import asyncio
+import json
+import logging
+import os
+import re
+import time
+from urllib.parse import urlencode
+
+import aiohttp
+from aiohttp import web
+
+from jellyinline import ids, render
+from jellyinline.gate import requests_open
+
+LOG = logging.getLogger("jellyinline")
+
+SEARCH_KEYS = {"searchterm"}
+ID_QUERY_KEYS = {
+    "ids", "seasonid", "parentid", "seriesid", "id", "itemid", "mediasourceid",
+}
+AVAILABLE = {4, 5}  # partially available, available
+PENDING = {2, 3}    # pending, processing
+STUB_LIMIT = 5
+SEERR_TIMEOUT = 1.5
+CACHE_SECONDS = 20
+
+HOP = {
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailers", "transfer-encoding", "upgrade", "host", "content-length",
+}
+
+
+def _query(request):
+    return {k.lower(): v for k, v in request.query.items()}
+
+
+def _token(request):
+    header = request.headers.get("Authorization") or request.headers.get("X-Emby-Authorization") or ""
+    match = re.search(r'Token="([^"]+)"', header)
+    if match:
+        return match.group(1)
+    for name in ("X-Emby-Token", "X-MediaBrowser-Token"):
+        if request.headers.get(name):
+            return request.headers[name]
+    q = _query(request)
+    return q.get("api_key") or q.get("apikey") or ""
+
+
+def _auth_header(request):
+    token = _token(request)
+    if request.headers.get("Authorization"):
+        return request.headers["Authorization"]
+    if token:
+        return f'MediaBrowser Token="{token}"'
+    return ""
+
+
+class App:
+    def __init__(self, session, settings):
+        self.session = session
+        self.settings = settings
+        self.cache = {}
+        self.locks = {}
+        self.art = {}
+        self.submitted = set()
+
+    def lock_for(self, key):
+        lock = self.locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self.locks[key] = lock
+        return lock
+
+    async def jellyfin(self, request, method=None, path=None, data=None):
+        url = self.settings["jellyfin"] + (path or request.path_qs)
+        headers = {}
+        auth = _auth_header(request)
+        if auth:
+            headers["Authorization"] = auth
+        if request.headers.get("Content-Type"):
+            headers["Content-Type"] = request.headers["Content-Type"]
+        timeout = aiohttp.ClientTimeout(total=30)
+        async with self.session.request(
+            method or request.method,
+            url,
+            headers=headers,
+            data=data,
+            timeout=timeout,
+            allow_redirects=False,
+        ) as resp:
+            body = await resp.read()
+            return resp.status, resp.headers, body
+
+    async def jellyfin_json(self, request, path):
+        status, _, body = await self.jellyfin(request, "GET", path)
+        if status != 200:
+            return status, None
+        return status, json.loads(body) if body else None
+
+    async def current_user(self, request):
+        if not _token(request):
+            return None
+        status, payload = await self.jellyfin_json(request, "/Users/Me")
+        if status != 200 or not payload or not payload.get("Id"):
+            return None
+        return payload
+
+    async def seerr(self, method, path, user_id=None, json_body=None, timeout=15):
+        headers = {"X-Api-Key": self.settings["seerr_key"], "Accept": "application/json"}
+        if user_id is not None:
+            headers["X-API-User"] = str(user_id)
+        url = self.settings["seerr"] + path
+        try:
+            async with self.session.request(
+                method,
+                url,
+                headers=headers,
+                json=json_body,
+                timeout=aiohttp.ClientTimeout(total=timeout),
+            ) as resp:
+                body = await resp.read()
+                payload = None
+                if body:
+                    try:
+                        payload = json.loads(body)
+                    except Exception:
+                        payload = None
+                return resp.status, payload
+        except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
+            LOG.warning("seerr %s %s failed: %s", method, path, exc)
+            return 0, None
+
+    async def seerr_user(self, jellyfin_user_id, create):
+        jid = ids.normalize(jellyfin_user_id)
+        status, payload = await self.seerr("GET", f"/api/v1/user/jellyfin/{jid}")
+        if status == 200 and payload:
+            return payload
+        if status != 404 or not create:
+            return None
+        async with self.lock_for("import:" + jid):
+            status, payload = await self.seerr("GET", f"/api/v1/user/jellyfin/{jid}")
+            if status == 200 and payload:
+                return payload
+            status, _ = await self.seerr(
+                "POST",
+                "/api/v1/user/import-from-jellyfin",
+                json_body={"jellyfinUserIds": [jid]},
+            )
+            if status not in (200, 201):
+                LOG.warning("import of jellyfin user %s failed: %s", jid, status)
+                return None
+            status, payload = await self.seerr("GET", f"/api/v1/user/jellyfin/{jid}")
+            if status == 200 and payload:
+                return payload
+            return None
+
+    async def cached_search(self, term):
+        now = time.monotonic()
+        hit = self.cache.get(term)
+        if hit and now - hit[0] < CACHE_SECONDS:
+            return hit[1]
+        status, payload = await self.seerr(
+            "GET",
+            "/api/v1/search?" + urlencode({"query": term, "page": 1}),
+            timeout=SEERR_TIMEOUT,
+        )
+        results = []
+        if status == 200 and payload:
+            results = payload.get("results") or []
+        self.cache[term] = (now, results)
+        return results
+
+    async def blocked(self, tmdb_id):
+        status, _ = await self.seerr("GET", f"/api/v1/blocklist/{int(tmdb_id)}", timeout=SEERR_TIMEOUT)
+        return status == 200
+
+    async def art_bytes(self, poster_path):
+        if not poster_path:
+            return None
+        if poster_path in self.art:
+            return self.art[poster_path]
+        url = "https://image.tmdb.org/t/p/w500" + poster_path
+        try:
+            async with self.session.get(url, timeout=aiohttp.ClientTimeout(total=8)) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.read()
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            return None
+        if len(self.art) > 200:
+            self.art.clear()
+        self.art[poster_path] = data
+        return data
+
+    async def media_details(self, kind, tmdb_id):
+        path = f"/api/v1/movie/{tmdb_id}" if kind == ids.MOVIE else f"/api/v1/tv/{tmdb_id}"
+        status, payload = await self.seerr("GET", path)
+        if status != 200:
+            return None
+        return payload
+
+    def server_id(self):
+        return self.settings.get("server_id") or ""
+
+
+def title_of(details, fallback=""):
+    return details.get("title") or details.get("name") or fallback
+
+
+def year_of(details):
+    date = details.get("releaseDate") or details.get("firstAirDate") or ""
+    return int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
+
+
+def media_status(details):
+    info = details.get("mediaInfo") or {}
+    return info.get("status")
+
+
+def season_status(details, season):
+    info = details.get("mediaInfo") or {}
+    for row in info.get("seasons") or []:
+        if row.get("seasonNumber") == season:
+            return row.get("status")
+    return info.get("status")
+
+
+def status_label(status):
+    if status in PENDING:
+        return "Requested"
+    if status in AVAILABLE:
+        return "Available"
+    return "Press play to request"
+
+
+def user_data(item_id):
+    return {
+        "PlaybackPositionTicks": 0,
+        "PlayCount": 0,
+        "IsFavorite": False,
+        "Played": False,
+        "Key": item_id,
+        "ItemId": item_id,
+    }
+
+
+def base_dto(item_id, name, item_type, server_id, details=None):
+    details = details or {}
+    dto = {
+        "Name": name,
+        "ServerId": server_id,
+        "Id": item_id,
+        "Type": item_type,
+        "ImageTags": {"Primary": "a11e5ee7"},
+        "BackdropImageTags": ["a11e5ee7"] if details.get("backdropPath") else [],
+        "UserData": user_data(item_id),
+        "ProviderIds": {"Tmdb": str(details.get("id") or "")},
+        "Overview": details.get("overview") or "",
+        "ProductionYear": year_of(details),
+        "PremiereDate": details.get("releaseDate") or details.get("firstAirDate"),
+        "CommunityRating": details.get("voteAverage"),
+        "LocationType": "FileSystem",
+    }
+    return dto
+
+
+def movie_dto(tmdb_id, details, server_id):
+    item_id = ids.make(ids.MOVIE, tmdb_id)
+    dto = base_dto(item_id, title_of(details), "Movie", server_id, details)
+    dto.update({
+        "IsFolder": False,
+        "MediaType": "Video",
+        "RunTimeTicks": int(render.VIDEO_SECONDS * 10_000_000),
+        "CanDownload": False,
+    })
+    return dto
+
+
+def series_dto(tmdb_id, details, server_id):
+    item_id = ids.make(ids.SERIES, tmdb_id)
+    seasons = [s for s in details.get("seasons") or [] if s.get("seasonNumber")]
+    dto = base_dto(item_id, title_of(details), "Series", server_id, details)
+    dto.update({
+        "IsFolder": True,
+        "ChildCount": len(seasons),
+        "Status": "Continuing" if details.get("inProduction") else "Ended",
+    })
+    return dto
+
+
+def season_dto(tmdb_id, season, details, server_id):
+    item_id = ids.make(ids.SEASON, tmdb_id, season)
+    name = f"Season {season}"
+    for row in details.get("seasons") or []:
+        if row.get("seasonNumber") == season and row.get("name"):
+            name = row["name"]
+            break
+    dto = base_dto(item_id, name, "Season", server_id, details)
+    dto.update({
+        "IsFolder": True,
+        "IndexNumber": season,
+        "SeriesId": ids.make(ids.SERIES, tmdb_id),
+        "SeriesName": title_of(details),
+        "ChildCount": 1,
+        "ParentId": ids.make(ids.SERIES, tmdb_id),
+    })
+    return dto
+
+
+def episode_dto(tmdb_id, season, details, server_id):
+    item_id = ids.make(ids.EPISODE, tmdb_id, season)
+    label = status_label(season_status(details, season))
+    dto = base_dto(item_id, f"Request Season {season}", "Episode", server_id, details)
+    dto.update({
+        "IsFolder": False,
+        "MediaType": "Video",
+        "IndexNumber": 1,
+        "ParentIndexNumber": season,
+        "SeriesId": ids.make(ids.SERIES, tmdb_id),
+        "SeasonId": ids.make(ids.SEASON, tmdb_id, season),
+        "SeriesName": title_of(details),
+        "SeasonName": f"Season {season}",
+        "Overview": label,
+        "RunTimeTicks": int(render.VIDEO_SECONDS * 10_000_000),
+        "CanDownload": False,
+        "ParentId": ids.make(ids.SEASON, tmdb_id, season),
+    })
+    return dto
+
+
+def wanted_types(query):
+    raw = query.get("includeitemtypes") or ""
+    if not raw:
+        return {"Movie", "Series"}
+    return {part.strip() for part in raw.split(",") if part.strip()}
+
+
+def eligible_search(query, path):
+    parts = [part.lower() for part in path.split("/") if part]
+    items_path = parts == ["items"] or (len(parts) == 3 and parts[0] == "users" and parts[2] == "items")
+    if not items_path:
+        return False
+    if not (query.get("searchterm") or "").strip():
+        return False
+    start = query.get("startindex") or "0"
+    if start not in ("", "0"):
+        return False
+    if query.get("parentid"):
+        return False
+    types = wanted_types(query)
+    return bool(types & {"Movie", "Series"})
+
+
+def result_kind(row):
+    media = row.get("mediaType")
+    if media == "movie":
+        return ids.MOVIE
+    if media == "tv":
+        return ids.SERIES
+    return None
+
+
+async def pick_stubs(app, rows, types):
+    chosen = []
+    for row in rows:
+        kind = result_kind(row)
+        if kind is None:
+            continue
+        if kind == ids.MOVIE and "Movie" not in types:
+            continue
+        if kind == ids.SERIES and "Series" not in types:
+            continue
+        if row.get("adult"):
+            continue
+        info = row.get("mediaInfo") or {}
+        if info.get("status") in AVAILABLE:
+            continue
+        if await app.blocked(row["id"]):
+            continue
+        chosen.append((kind, row))
+        if len(chosen) >= STUB_LIMIT:
+            break
+    return chosen
+
+
+async def handle_search(app, request):
+    status, headers, body = await app.jellyfin(request)
+    query = _query(request)
+    if status != 200 or not eligible_search(query, request.path):
+        return proxy_response(status, headers, body)
+    user = await app.current_user(request)
+    if user is None:
+        return proxy_response(status, headers, body)
+    try:
+        payload = json.loads(body)
+    except Exception:
+        return proxy_response(status, headers, body)
+    term = query["searchterm"].strip()
+    rows = await app.cached_search(term)
+    stubs = await pick_stubs(app, rows, wanted_types(query))
+    items = list(payload.get("Items") or [])
+    existing = {(item.get("ProviderIds") or {}).get("Tmdb") for item in items}
+    server_id = payload.get("Items") and items[0].get("ServerId") or app.server_id()
+    if not server_id:
+        server_id = (await server_id_lookup(app, request)) or ""
+    added = 0
+    for kind, row in stubs:
+        if str(row["id"]) in existing:
+            continue
+        if kind == ids.MOVIE:
+            items.append(movie_dto(row["id"], row, server_id))
+        else:
+            items.append(series_dto(row["id"], row, server_id))
+        added += 1
+    payload["Items"] = items
+    if "TotalRecordCount" in payload:
+        payload["TotalRecordCount"] = int(payload.get("TotalRecordCount") or 0) + added
+    return web.json_response(payload)
+
+
+async def server_id_lookup(app, request):
+    status, _, body = await app.jellyfin(request, "GET", "/System/Info/Public")
+    if status != 200:
+        return ""
+    try:
+        return json.loads(body).get("Id") or ""
+    except Exception:
+        return ""
+
+
+def proxy_response(status, headers, body):
+    out = web.Response(status=status, body=body)
+    for key, value in headers.items():
+        if key.lower() not in HOP and key.lower() != "content-type":
+            out.headers[key] = value
+    if headers.get("Content-Type"):
+        out.headers["Content-Type"] = headers["Content-Type"]
+    return out
+
+
+def path_parts(path):
+    return [part for part in path.split("/") if part]
+
+
+def fake_in_request(request):
+    if ids.mentions_fake(request.path):
+        return True
+    for key, value in request.query.items():
+        if key.lower() in ID_QUERY_KEYS and ids.mentions_fake(value):
+            return True
+    return False
+
+
+async def details_for(app, kind, tmdb_id):
+    details = await app.media_details(ids.MOVIE if kind == ids.MOVIE else ids.SERIES, tmdb_id)
+    return details
+
+
+async def dto_for(app, item_id, server_id):
+    parsed = ids.parse(item_id)
+    if not parsed:
+        return None
+    kind, season, tmdb_id = parsed
+    details = await details_for(app, kind, tmdb_id)
+    if not details:
+        return None
+    if kind == ids.MOVIE:
+        return movie_dto(tmdb_id, details, server_id)
+    if kind == ids.SERIES:
+        return series_dto(tmdb_id, details, server_id)
+    if kind == ids.SEASON:
+        return season_dto(tmdb_id, season, details, server_id)
+    return episode_dto(tmdb_id, season, details, server_id)
+
+
+async def handle_ids_query(app, request):
+    query = _query(request)
+    raw = request.query.get("ids") or request.query.get("Ids") or ""
+    wanted = [part for part in raw.split(",") if part]
+    real = [part for part in wanted if not ids.is_fake(part)]
+    fake = [part for part in wanted if ids.is_fake(part)]
+    items = []
+    total = 0
+    server_id = app.server_id() or await server_id_lookup(app, request)
+    if real:
+        pairs = [(k, v) for k, v in request.query.items() if k.lower() != "ids"]
+        pairs.append(("ids", ",".join(real)))
+        path = request.path + "?" + urlencode(pairs)
+        status, _, body = await app.jellyfin(request, "GET", path)
+        if status != 200:
+            return web.Response(status=status, body=body)
+        payload = json.loads(body)
+        items.extend(payload.get("Items") or [])
+        total = int(payload.get("TotalRecordCount") or len(items))
+        if items and items[0].get("ServerId"):
+            server_id = items[0]["ServerId"]
+    for item_id in fake:
+        dto = await dto_for(app, item_id, server_id)
+        if dto:
+            items.append(dto)
+            total += 1
+    return web.json_response({"Items": items, "TotalRecordCount": total, "StartIndex": 0})
+
+
+async def handle_item(app, request, item_id):
+    user_needed = "/users/" in request.path.lower()
+    if user_needed and await app.current_user(request) is None and _token(request):
+        return web.Response(status=401)
+    server_id = app.server_id() or await server_id_lookup(app, request)
+    dto = await dto_for(app, item_id, server_id)
+    if not dto:
+        return web.Response(status=404, text="Not found")
+    return web.json_response(dto)
+
+
+async def handle_seasons(app, request, series_id):
+    parsed = ids.parse(series_id)
+    if not parsed or parsed[0] != ids.SERIES:
+        return web.Response(status=404)
+    details = await details_for(app, ids.SERIES, parsed[2])
+    if not details:
+        return web.Response(status=404)
+    server_id = app.server_id() or await server_id_lookup(app, request)
+    items = []
+    for row in details.get("seasons") or []:
+        number = row.get("seasonNumber") or 0
+        if number <= 0:
+            continue
+        items.append(season_dto(parsed[2], number, details, server_id))
+    return web.json_response({"Items": items, "TotalRecordCount": len(items)})
+
+
+async def handle_episodes(app, request, series_id):
+    parsed = ids.parse(series_id)
+    if not parsed or parsed[0] != ids.SERIES:
+        return web.Response(status=404)
+    season_id = _query(request).get("seasonid")
+    season_parsed = ids.parse(season_id) if season_id else None
+    # One playable item only, and only when the client asked for that season.
+    # A bare episode list would let autoplay walk into the next season.
+    if not season_parsed or season_parsed[0] != ids.SEASON or season_parsed[2] != parsed[2]:
+        return web.json_response({"Items": [], "TotalRecordCount": 0})
+    details = await details_for(app, ids.SERIES, parsed[2])
+    if not details:
+        return web.Response(status=404)
+    server_id = app.server_id() or await server_id_lookup(app, request)
+    item = episode_dto(parsed[2], season_parsed[1], details, server_id)
+    return web.json_response({"Items": [item], "TotalRecordCount": 1})
+
+
+async def handle_image(app, request, item_id):
+    parsed = ids.parse(item_id)
+    if not parsed:
+        return web.Response(status=404)
+    kind, season, tmdb_id = parsed
+    details = await details_for(app, kind, tmdb_id)
+    if not details:
+        return web.Response(status=404)
+    query = _query(request)
+    width = int(query["fillwidth"]) if query.get("fillwidth", "").isdigit() else None
+    height = int(query["fillheight"]) if query.get("fillheight", "").isdigit() else None
+    if query.get("maxwidth", "").isdigit():
+        width = width or int(query["maxwidth"])
+    if query.get("maxheight", "").isdigit():
+        height = height or int(query["maxheight"])
+    art = await app.art_bytes(details.get("posterPath") or details.get("backdropPath"))
+    if kind == ids.EPISODE:
+        subtitle = status_label(season_status(details, season))
+        title = f"Season {season}"
+    elif kind == ids.SEASON:
+        subtitle = status_label(season_status(details, season))
+        title = f"Season {season}"
+    else:
+        subtitle = status_label(media_status(details) if kind == ids.MOVIE else None)
+        if kind == ids.SERIES and media_status(details) in PENDING:
+            subtitle = "Requested"
+        title = title_of(details)
+    image = render.poster_image(title, subtitle, art)
+    if width or height:
+        image = render._fit(image, width, height)
+    quality = int(query["quality"]) if query.get("quality", "").isdigit() else 90
+    return web.Response(body=render.jpeg_bytes(image, quality), content_type="image/jpeg")
+
+
+def playback_payload(item_id, session_id):
+    ticks = int(render.VIDEO_SECONDS * 10_000_000)
+    source = {
+        "Protocol": "File",
+        "Id": item_id,
+        "Path": f"/videos/{item_id}/stream.mp4",
+        "Type": "Default",
+        "Container": "mp4",
+        "Name": "Request status",
+        "IsRemote": False,
+        "RunTimeTicks": ticks,
+        "SupportsDirectPlay": True,
+        "SupportsDirectStream": True,
+        "SupportsTranscoding": False,
+        "MediaStreams": [
+            {"Codec": "h264", "Type": "Video", "Index": 0, "Width": 1280, "Height": 720},
+            {"Codec": "aac", "Type": "Audio", "Index": 1, "Channels": 2},
+        ],
+    }
+    return {"MediaSources": [source], "PlaySessionId": session_id}
+
+
+async def handle_playback_info(app, request, item_id):
+    if not ids.parse(item_id):
+        return web.Response(status=404)
+    if await app.current_user(request) is None:
+        return web.Response(status=401)
+    return web.json_response(playback_payload(ids.normalize(item_id), "jellyinline"))
+
+
+def play_target(item_id):
+    parsed = ids.parse(item_id)
+    if not parsed:
+        return None
+    kind, season, tmdb_id = parsed
+    if kind == ids.MOVIE:
+        return "movie", tmdb_id, None
+    if kind == ids.EPISODE:
+        return "tv", tmdb_id, season
+    return None
+
+
+async def submit_request(app, request, media_type, tmdb_id, season):
+    """Return a short status line. Submits at most once per title and season."""
+    if app.settings["dry_run"]:
+        return "Dry run. This request was not sent."
+    if not requests_open(app.settings["gate"]):
+        return "The server is full. Requests are closed."
+    user = await app.current_user(request)
+    if user is None:
+        return "Sign in again, then press play."
+    seerr_user = await app.seerr_user(user["Id"], create=True)
+    if not seerr_user:
+        return "The request could not be sent."
+    seerr_id = seerr_user.get("id")
+    if seerr_id is None:
+        return "The request could not be sent."
+    key = f"req:{seerr_id}:{media_type}:{tmdb_id}:{season or 0}"
+    async with app.lock_for(key):
+        if key in app.submitted:
+            return "Already requested."
+        details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id)
+        status = media_status(details or {})
+        if media_type == "tv":
+            status = season_status(details or {}, season)
+        if status in AVAILABLE:
+            return "This is already in the library."
+        if status in PENDING:
+            app.submitted.add(key)
+            return "Already requested."
+        body = {"mediaType": media_type, "mediaId": tmdb_id}
+        if media_type == "tv":
+            body["seasons"] = [season]
+        code, payload = await app.seerr(
+            "POST", "/api/v1/request", user_id=seerr_id, json_body=body
+        )
+        if code in (200, 201):
+            app.submitted.add(key)
+            if payload and payload.get("status") == 1:
+                return "Request sent. Waiting for approval."
+            return "Request sent."
+        if code == 409:
+            app.submitted.add(key)
+            return "Already requested."
+        if code == 202:
+            return "Those seasons are already requested or available."
+        LOG.warning("request failed: %s %s", code, payload)
+        return "The request could not be sent."
+
+
+async def handle_stream(app, request, item_id):
+    target = play_target(item_id)
+    if not target:
+        return web.Response(status=404)
+    media_type, tmdb_id, season = target
+    details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
+    title = title_of(details, "Request")
+    if season:
+        title = f"{title} — Season {season}"
+    message = await submit_request(app, request, media_type, tmdb_id, season)
+    art = await app.art_bytes(details.get("backdropPath") or details.get("posterPath"))
+    path = await asyncio.to_thread(
+        render.video_path, app.settings["cache"], title, [message, "Play this again to refresh the status."], art
+    )
+    return range_file(request, path)
+
+
+def range_file(request, path):
+    size = os.path.getsize(path)
+    start, end = 0, size - 1
+    status = 200
+    header = request.headers.get("Range")
+    if header and header.startswith("bytes="):
+        spec = header.split("=", 1)[1].split(",")[0]
+        left, _, right = spec.partition("-")
+        if left:
+            start = int(left)
+        if right:
+            end = int(right)
+        end = min(end, size - 1)
+        start = min(start, end)
+        status = 206
+    length = end - start + 1
+    with open(path, "rb") as handle:
+        handle.seek(start)
+        body = handle.read(length)
+    resp = web.Response(status=status, body=body, content_type="video/mp4")
+    resp.headers["Accept-Ranges"] = "bytes"
+    resp.headers["Content-Length"] = str(length)
+    if status == 206:
+        resp.headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return resp
+
+
+async def empty_list(_app, _request):
+    return web.json_response({"Items": [], "TotalRecordCount": 0})
+
+
+async def dispatch(request):
+    app = request.app["shim"]
+    path = request.path
+    lower = path.lower()
+    if lower == "/health":
+        return web.Response(text="ok")
+
+    query = _query(request)
+    if any(key.lower() in SEARCH_KEYS for key in request.query) and not fake_in_request(request):
+        if request.method == "GET":
+            return await handle_search(app, request)
+        status, headers, body = await app.jellyfin(request)
+        return proxy_response(status, headers, body)
+
+    if not fake_in_request(request):
+        status, headers, body = await app.jellyfin(request)
+        return proxy_response(status, headers, body)
+
+    parts_now = [part.lower() for part in path.split("/") if part]
+    items_list = parts_now == ["items"] or (
+        len(parts_now) == 3 and parts_now[0] == "users" and parts_now[2] == "items"
+    )
+    if request.method == "GET" and items_list and query.get("ids"):
+        return await handle_ids_query(app, request)
+
+    parts = path_parts(path)
+    lower_parts = [p.lower() for p in parts]
+
+    # /Items/{id} and /Users/{user}/Items/{id}
+    if request.method == "GET" and lower_parts[:1] == ["items"] and len(lower_parts) == 2 and ids.is_fake(parts[1]):
+        return await handle_item(app, request, parts[1])
+    if request.method == "GET" and lower_parts[:1] == ["users"] and len(lower_parts) == 4 and lower_parts[2] == "items" and ids.is_fake(parts[3]):
+        return await handle_item(app, request, parts[3])
+
+    # images
+    if request.method == "GET" and "images" in lower_parts:
+        for part in parts:
+            if ids.is_fake(part):
+                return await handle_image(app, request, part)
+
+    if request.method == "GET" and lower_parts[:1] == ["shows"] and len(lower_parts) == 3 and ids.is_fake(parts[1]):
+        if lower_parts[2] == "seasons":
+            return await handle_seasons(app, request, parts[1])
+        if lower_parts[2] == "episodes":
+            return await handle_episodes(app, request, parts[1])
+
+    if lower_parts[:1] == ["items"] and len(lower_parts) == 3 and lower_parts[2] == "playbackinfo" and ids.is_fake(parts[1]):
+        return await handle_playback_info(app, request, parts[1])
+
+    if request.method in ("GET", "HEAD") and lower_parts[:1] == ["videos"] and len(parts) >= 2 and ids.is_fake(parts[1]):
+        leaf = lower_parts[-1]
+        if leaf.startswith("stream") or leaf.endswith(".m3u8") or leaf.endswith(".ts"):
+            if request.method == "HEAD":
+                return web.Response(content_type="video/mp4")
+            return await handle_stream(app, request, parts[1])
+
+    # Detail-page extras that would otherwise 404 and bounce some clients back.
+    if request.method == "GET" and any(ids.is_fake(part) for part in parts):
+        if lower_parts[-1] in {
+            "similar", "thememedia", "collections", "ancestors", "intros",
+            "specialfeatures", "localtrailers", "additionalparts", "mediasegments",
+        } or lower.startswith("/mediasegments/"):
+            return await empty_list(app, request)
+        if lower_parts[0] in {"userplayeditems", "userfavoriteitems"}:
+            return web.json_response(user_data(parts[-1]))
+
+    return web.Response(status=404, text="Not found")
+
+
+def build_app(settings, session):
+    app = web.Application()
+    app["shim"] = App(session, settings)
+    app.router.add_route("*", "/{tail:.*}", dispatch)
+    return app
+
+
+def load_settings():
+    return {
+        "jellyfin": os.environ.get("JELLYFIN_URL", "http://jellyfin:8096").rstrip("/"),
+        "seerr": os.environ.get("SEERR_URL", "http://seerr:5055").rstrip("/"),
+        "seerr_key": os.environ["SEERR_API_KEY"],
+        "gate": os.environ.get("GATE_FILE", "/gate/seerr-gate.yml"),
+        "dry_run": os.environ.get("REQUEST_DRY_RUN", "") == "1",
+        "cache": os.environ.get("CACHE_DIR", "/tmp/jellyinline"),
+        "server_id": os.environ.get("JELLYFIN_SERVER_ID", ""),
+    }
+
+
+async def _run():
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    settings = load_settings()
+    timeout = aiohttp.ClientTimeout(total=30)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        app = build_app(settings, session)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "8080")))
+        await site.start()
+        LOG.info("listening, jellyfin=%s dry_run=%s", settings["jellyfin"], settings["dry_run"])
+        while True:
+            await asyncio.sleep(3600)
+
+
+def main():
+    asyncio.run(_run())
