@@ -4,7 +4,8 @@ Each id is 32 hex characters:
 
     a11e5ee7 KK SS TTTTTTTT 000000000000
 
-KK is the kind, SS is the season (00 when the item is not a season),
+KK is the kind, SS is the season (00 when the item is not a season,
+or when an episode stands for a request of the whole series),
 and TTTTTTTT is the TMDB id. The id is the only state the shim keeps.
 """
 
@@ -47,7 +48,8 @@ def parse(item_id):
     tmdb_id = int(value[12:20], 16)
     if kind not in _KINDS:
         return None
-    if kind in (SEASON, EPISODE) and season == 0:
+    # Episode season 0 is the playable item for requesting the whole series.
+    if kind == SEASON and season == 0:
         return None
     if kind in (MOVIE, SERIES) and season != 0:
         return None

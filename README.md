@@ -11,7 +11,7 @@ A stub id starts with `a11e5ee7`. The rest of the id is the kind, the season, an
 Opening a stub does not create a request. The request is sent when the client fetches the video. The response is a short MP4 with the title and the Seerr status.
 
 - Movies: Play requests the movie.
-- Shows: each season contains one item, `Request Season N`. Play requests that season.
+- Shows: Play on the series requests every season that is not already requested or available. Each season contains one item, `Request Season N`. Play on that season, or on that item, requests only that season.
 - A user with no Seerr account is imported on that first Play.
 - If the disk gate is closed, Play sends nothing.
 

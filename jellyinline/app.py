@@ -10,6 +10,7 @@ from urllib.parse import quote, urlencode
 
 import aiohttp
 from aiohttp import web
+from yarl import URL
 
 from jellyinline import ids, render
 from jellyinline.gate import requests_open
@@ -22,7 +23,7 @@ ID_QUERY_KEYS = {
 }
 AVAILABLE = {4, 5}  # partially available, available
 PENDING = {2, 3}    # pending, processing
-IMAGE_TAG = "inline2"
+IMAGE_TAG = "inline3"
 STUB_LIMIT = 5
 SEERR_TIMEOUT = 1.5
 CACHE_SECONDS = 20
@@ -133,7 +134,9 @@ class App:
         headers = {"X-Api-Key": self.settings["seerr_key"], "Accept": "application/json"}
         if user_id is not None:
             headers["X-API-User"] = str(user_id)
-        url = self.settings["seerr"] + path
+        # Keep percent-encoding intact. aiohttp otherwise decodes %27 to ',
+        # and Seerr rejects a query value that still contains an apostrophe.
+        url = URL(self.settings["seerr"] + path, encoded=True)
         try:
             async with self.session.request(
                 method,
@@ -243,11 +246,32 @@ def media_status(details):
 
 
 def season_status(details, season):
+    """Status of one season.
+
+    Seerr often leaves mediaInfo.seasons empty and only marks the show
+    as processing. Falling back to that show status made every season
+    look requested when only one season had been asked for.
+    """
     info = details.get("mediaInfo") or {}
     for row in info.get("seasons") or []:
         if row.get("seasonNumber") == season:
             return row.get("status")
-    return info.get("status")
+    pending = False
+    completed = False
+    for req in info.get("requests") or []:
+        seasons = _request_seasons(req)
+        if season not in seasons:
+            continue
+        status = req.get("status")
+        if status in (1, 2):
+            pending = True
+        elif status == 5:
+            completed = True
+    if pending:
+        return 3
+    if completed:
+        return 5
+    return None
 
 
 def requested(details, season=None):
@@ -258,7 +282,23 @@ def requested(details, season=None):
     for row in (details.get("mediaInfo") or {}).get("seasons") or []:
         if row.get("status") in PENDING:
             return True
+    for req in (details.get("mediaInfo") or {}).get("requests") or []:
+        if req.get("status") in (1, 2) and _request_seasons(req):
+            return True
     return False
+
+
+def requestable_seasons(details):
+    numbers = []
+    for row in details.get("seasons") or []:
+        number = row.get("seasonNumber") or 0
+        if number <= 0:
+            continue
+        status = season_status(details, number)
+        if status in AVAILABLE or status in PENDING:
+            continue
+        numbers.append(number)
+    return numbers
 
 
 def _request_seasons(req):
@@ -300,8 +340,41 @@ def request_status_text(details, season=None):
     return "The request is in progress."
 
 
+def series_coming_soon(details):
+    """True when every remaining season is already requested.
+
+    A show can be marked processing because one season was requested.
+    The series page should still offer Play for the seasons that are left.
+    """
+    if requestable_seasons(details):
+        return False
+    if requested(details):
+        return True
+    for row in details.get("seasons") or []:
+        number = row.get("seasonNumber") or 0
+        if number > 0 and season_status(details, number) in PENDING:
+            return True
+    return False
+
+
 def library_notice(kind, details, season=None):
+    if season:
+        if season_status(details, season) in AVAILABLE:
+            return f"Season {season} is already in the library."
+        if requested(details, season):
+            notice = (
+                f"Season {season} is not available yet but it has been requested and is coming soon!"
+            )
+            return notice + " " + request_status_text(details, season)
+        return f"Press Play to Request Season {season}."
     noun = "movie" if kind == ids.MOVIE else "show"
+    if kind == ids.SERIES:
+        if series_coming_soon(details):
+            notice = (
+                "This show is not available yet but it has been requested and is coming soon!"
+            )
+            return notice + " " + request_status_text(details)
+        return "This show is not in the library yet. Press Play to request the entire series."
     if requested(details, season):
         notice = (
             f"This {noun} is not available yet but it has been requested and is coming soon!"
@@ -341,6 +414,7 @@ def base_dto(item_id, name, item_type, server_id, details=None):
         "UserData": user_data(item_id),
         "ProviderIds": {"Tmdb": str(details.get("id") or "")},
         "Overview": details.get("overview") or "",
+        "PrimaryImageAspectRatio": 2 / 3,
         "ProductionYear": year_of(details),
         "PremiereDate": details.get("releaseDate") or details.get("firstAirDate"),
         "CommunityRating": details.get("voteAverage"),
@@ -416,12 +490,7 @@ def series_dto(tmdb_id, details, server_id):
 
 def season_dto(tmdb_id, season, details, server_id):
     item_id = ids.make(ids.SEASON, tmdb_id, season)
-    name = f"Season {season}"
-    for row in details.get("seasons") or []:
-        if row.get("seasonNumber") == season and row.get("name"):
-            name = row["name"]
-            break
-    dto = base_dto(item_id, name, "Season", server_id, details)
+    dto = base_dto(item_id, f"Season {season}", "Season", server_id, details)
     dto.update({
         "IsFolder": True,
         "IndexNumber": season,
@@ -436,29 +505,57 @@ def season_dto(tmdb_id, season, details, server_id):
 
 def episode_dto(tmdb_id, season, details, server_id):
     item_id = ids.make(ids.EPISODE, tmdb_id, season)
-    dto = base_dto(item_id, f"Request Season {season}", "Episode", server_id, details)
+    if season:
+        name = f"Request Season {season}"
+        overview = library_notice(ids.SERIES, details, season)
+        season_id = ids.make(ids.SEASON, tmdb_id, season)
+        season_name = f"Season {season}"
+        parent_id = season_id
+    else:
+        name = "Request Series"
+        overview = library_notice(ids.SERIES, details)
+        season_id = None
+        season_name = None
+        parent_id = ids.make(ids.SERIES, tmdb_id)
+    dto = base_dto(item_id, name, "Episode", server_id, details)
     dto.update({
         "IsFolder": False,
         "MediaType": "Video",
         "IndexNumber": 1,
-        "ParentIndexNumber": season,
         "SeriesId": ids.make(ids.SERIES, tmdb_id),
-        "SeasonId": ids.make(ids.SEASON, tmdb_id, season),
         "SeriesName": title_of(details),
-        "SeasonName": f"Season {season}",
-        "Overview": library_notice(ids.SERIES, details, season),
+        "Overview": overview,
         "RunTimeTicks": int(render.VIDEO_SECONDS * 10_000_000),
         "CanDownload": False,
-        "ParentId": ids.make(ids.SEASON, tmdb_id, season),
+        "ParentId": parent_id,
     })
+    if season_id:
+        dto["SeasonId"] = season_id
+        dto["SeasonName"] = season_name
+        dto["ParentIndexNumber"] = season
     return attach_source(dto)
 
 
+def _csv_set(raw):
+    return {part.strip() for part in (raw or "").split(",") if part.strip()}
+
+
 def wanted_types(query):
-    raw = query.get("includeitemtypes") or ""
-    if not raw:
-        return {"Movie", "Series"}
-    return {part.strip() for part in raw.split(",") if part.strip()}
+    """Stub types this search is actually asking for.
+
+    The web client builds the Videos row with MediaTypes=Video and
+    ExcludeItemTypes=Movie, and without IncludeItemTypes. Treating a
+    missing include list as Movie+Series duplicated every suggestion there.
+    """
+    excluded = _csv_set(query.get("excludeitemtypes"))
+    included = _csv_set(query.get("includeitemtypes"))
+    if included:
+        types = included
+    elif query.get("mediatypes"):
+        types = {"Movie"} if "Video" in _csv_set(query.get("mediatypes")) else set()
+    else:
+        types = {"Movie", "Series"}
+    return types - excluded
 
 
 def eligible_search(query, path):
@@ -487,7 +584,13 @@ def result_kind(row):
 
 
 async def pick_stubs(app, rows, types):
+    """Keep a few missing movies and a few missing shows.
+
+    Seerr often ranks several shows ahead of the matching movie. A single
+    shared cap hid titles such as a movie that appears after those shows.
+    """
     chosen = []
+    counts = {ids.MOVIE: 0, ids.SERIES: 0}
     for row in rows:
         kind = result_kind(row)
         if kind is None:
@@ -501,10 +604,13 @@ async def pick_stubs(app, rows, types):
         info = row.get("mediaInfo") or {}
         if info.get("status") in AVAILABLE:
             continue
+        if counts[kind] >= STUB_LIMIT:
+            continue
         if await app.blocked(row["id"]):
             continue
         chosen.append((kind, row))
-        if len(chosen) >= STUB_LIMIT:
+        counts[kind] += 1
+        if counts[ids.MOVIE] >= STUB_LIMIT and counts[ids.SERIES] >= STUB_LIMIT:
             break
     return chosen
 
@@ -660,17 +766,26 @@ async def handle_episodes(app, request, series_id):
     parsed = ids.parse(series_id)
     if not parsed or parsed[0] != ids.SERIES:
         return web.Response(status=404)
-    season_id = _query(request).get("seasonid")
+    query = _query(request)
+    season_id = query.get("seasonid")
     season_parsed = ids.parse(season_id) if season_id else None
-    # One playable item only, and only when the client asked for that season.
-    # A bare episode list would let autoplay walk into the next season.
-    if not season_parsed or season_parsed[0] != ids.SEASON or season_parsed[2] != parsed[2]:
-        return web.json_response({"Items": [], "TotalRecordCount": 0})
+    start_parsed = ids.parse(query.get("startitemid") or "")
     details = await details_for(app, ids.SERIES, parsed[2])
     if not details:
         return web.Response(status=404)
     server_id = app.server_id() or await server_id_lookup(app, request)
-    item = episode_dto(parsed[2], season_parsed[1], details, server_id)
+    # One playable item only. A full episode list would let autoplay walk
+    # into another season. Series Play asks with no season and requests
+    # the whole show. Episode Play asks with startItemId and no season.
+    if season_parsed and season_parsed[0] == ids.SEASON and season_parsed[2] == parsed[2]:
+        season = season_parsed[1]
+    elif start_parsed and start_parsed[0] == ids.EPISODE and start_parsed[2] == parsed[2]:
+        season = start_parsed[1]
+    elif not season_id and not query.get("startitemid"):
+        season = 0
+    else:
+        return web.json_response({"Items": [], "TotalRecordCount": 0})
+    item = episode_dto(parsed[2], season, details, server_id)
     return web.json_response({"Items": [item], "TotalRecordCount": 1})
 
 
@@ -693,8 +808,14 @@ async def handle_image(app, request, item_id):
     if "backdrop" in request.path.lower():
         image = render.dim_image(art)
     else:
-        season_no = season if kind in (ids.SEASON, ids.EPISODE) else None
-        banner = "Coming soon!" if requested(details, season_no) else "Request me!"
+        season_no = season if kind in (ids.SEASON, ids.EPISODE) and season else None
+        if season_no:
+            coming = requested(details, season_no)
+        elif kind in (ids.SERIES, ids.SEASON, ids.EPISODE):
+            coming = series_coming_soon(details)
+        else:
+            coming = requested(details)
+        banner = "Coming soon!" if coming else "Request me!"
         image = render.poster_image(banner, art)
     if width or height:
         image = render._fit(image, width, height)
@@ -721,7 +842,9 @@ def play_target(item_id):
     kind, season, tmdb_id = parsed
     if kind == ids.MOVIE:
         return "movie", tmdb_id, None
-    if kind == ids.EPISODE:
+    if kind == ids.SERIES or (kind == ids.EPISODE and season == 0):
+        return "tv", tmdb_id, None
+    if kind in (ids.EPISODE, ids.SEASON):
         return "tv", tmdb_id, season
     return None
 
@@ -745,18 +868,31 @@ async def submit_request(app, request, media_type, tmdb_id, season):
     async with app.lock_for(key):
         if key in app.submitted:
             return "Already requested."
-        details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id)
-        status = media_status(details or {})
-        if media_type == "tv":
-            status = season_status(details or {}, season)
-        if status in AVAILABLE:
-            return "This is already in the library."
-        if status in PENDING:
-            app.submitted.add(key)
-            return "Already requested."
+        details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
         body = {"mediaType": media_type, "mediaId": tmdb_id}
-        if media_type == "tv":
+        if media_type == "tv" and season:
+            status = season_status(details, season)
+            if status in AVAILABLE:
+                return "This is already in the library."
+            if status in PENDING:
+                app.submitted.add(key)
+                return "Already requested."
             body["seasons"] = [season]
+        elif media_type == "tv":
+            seasons = requestable_seasons(details)
+            if not seasons:
+                app.submitted.add(key)
+                if media_status(details) in AVAILABLE:
+                    return "This is already in the library."
+                return "Already requested."
+            body["seasons"] = seasons
+        else:
+            status = media_status(details)
+            if status in AVAILABLE:
+                return "This is already in the library."
+            if status in PENDING:
+                app.submitted.add(key)
+                return "Already requested."
         code, payload = await app.seerr(
             "POST", "/api/v1/request", user_id=seerr_id, json_body=body
         )
@@ -783,6 +919,8 @@ async def handle_stream(app, request, item_id):
     title = title_of(details, "Request")
     if season:
         title = f"{title} — Season {season}"
+    elif media_type == "tv":
+        title = f"{title} — Entire series"
     message = await submit_request(app, request, media_type, tmdb_id, season)
     art = await app.art_bytes(details.get("backdropPath") or details.get("posterPath"))
     path = await asyncio.to_thread(

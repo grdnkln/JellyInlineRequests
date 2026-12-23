@@ -14,6 +14,10 @@ SERIES = ids.make(ids.SERIES, 1399)
 SEASON = ids.make(ids.SEASON, 1399, 2)
 EPISODE = ids.make(ids.EPISODE, 1399, 2)
 OTHER_EPISODE = ids.make(ids.EPISODE, 1399, 3)
+SERIES_EPISODE = ids.make(ids.EPISODE, 1399, 0)
+PARTIAL = ids.make(ids.SERIES, 30474)
+PARTIAL_SEASON_2 = ids.make(ids.SEASON, 30474, 2)
+PARTIAL_SEASON_3 = ids.make(ids.SEASON, 30474, 3)
 
 
 class FakeResponse:
@@ -44,6 +48,7 @@ class FakeSession:
         self.library = {"Items": [{"Id": "abc", "Name": "Local", "ProviderIds": {}, "ServerId": "srv"}], "TotalRecordCount": 1}
 
     def request(self, method, url, headers=None, data=None, json=None, timeout=None, allow_redirects=False):
+        url = str(url)
         self.calls.append((method, url, headers or {}, json))
         return self._route(method, url, headers or {}, json)
 
@@ -67,15 +72,22 @@ class FakeSession:
         if "/api/v1/search?" in url:
             if self.search_status != 200:
                 return FakeResponse(self.search_status, {"message": "down"})
-            # Seerr rejects '+' used as a space in the query string.
-            if "+" in url.split("?", 1)[-1]:
+            # Seerr rejects '+' used as a space, and a raw apostrophe.
+            query = url.split("?", 1)[-1]
+            if "+" in query or "'" in query:
                 return FakeResponse(400, {"message": "Parameter 'query' must be url encoded."})
-            return FakeResponse(200, {"results": [
+            results = [
                 {"id": 603, "mediaType": "movie", "title": "Owned", "mediaInfo": {"status": 5}, "posterPath": None},
                 {"id": 999001, "mediaType": "movie", "title": "Missing Movie", "posterPath": None},
                 {"id": 1399, "mediaType": "tv", "name": "Missing Show", "posterPath": None},
                 {"id": 5, "mediaType": "person", "name": "Someone"},
-            ]})
+            ]
+            if "crowded" in url:
+                results = [
+                    {"id": 2000 + n, "mediaType": "tv", "name": f"Show {n}", "posterPath": None}
+                    for n in range(6)
+                ] + [{"id": 999001, "mediaType": "movie", "title": "Missing Movie", "posterPath": None}]
+            return FakeResponse(200, {"results": results})
         if "/api/v1/blocklist/" in url:
             return FakeResponse(404, {"message": "no"})
         if "/api/v1/user/jellyfin/" in url:
@@ -108,6 +120,28 @@ class FakeSession:
                 "posterPath": None,
             })
         if "/api/v1/tv/" in url and "/season/" not in url:
+            tmdb = int(url.rsplit("/", 1)[-1])
+            if tmdb == 30474:
+                # Seerr often names seasons "3" and leaves mediaInfo.seasons empty
+                # after a single-season request.
+                return FakeResponse(200, {
+                    "id": 30474,
+                    "name": "Partial Show",
+                    "overview": "A partly requested show.",
+                    "posterPath": None,
+                    "seasons": [
+                        {"seasonNumber": 2, "name": "2"},
+                        {"seasonNumber": 3, "name": "3"},
+                    ],
+                    "mediaInfo": {
+                        "status": 3,
+                        "seasons": [],
+                        "requests": [{
+                            "status": 2,
+                            "seasons": [{"seasonNumber": 3}],
+                        }],
+                    },
+                })
             return FakeResponse(200, {
                 "id": 1399,
                 "name": "Missing Show",
@@ -115,8 +149,8 @@ class FakeSession:
                 "posterPath": None,
                 "seasons": [
                     {"seasonNumber": 0, "name": "Specials"},
-                    {"seasonNumber": 1, "name": "Season 1"},
-                    {"seasonNumber": 2, "name": "Season 2"},
+                    {"seasonNumber": 1, "name": "1"},
+                    {"seasonNumber": 2, "name": "2"},
                 ],
                 "mediaInfo": {"status": 1, "seasons": [{"seasonNumber": 1, "status": 5}]},
             })
@@ -164,6 +198,7 @@ AUTH = {"Authorization": 'MediaBrowser Token="good"'}
 def test_ids_round_trip():
     assert ids.parse(MOVIE) == (ids.MOVIE, 0, 999001)
     assert ids.parse(EPISODE) == (ids.EPISODE, 2, 1399)
+    assert ids.parse(SERIES_EPISODE) == (ids.EPISODE, 0, 1399)
     assert ids.parse("abc") is None
     assert ids.is_fake(ids.make(ids.MOVIE, 1))
 
@@ -193,6 +228,72 @@ def test_search_adds_missing_titles_only(gate_file, tmp_path):
             assert "Missing Show" in names
             assert "Owned" not in names
             assert payload["TotalRecordCount"] == 3
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_search_percent_encodes_apostrophes(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            resp = await client.get(
+                "/Items?searchTerm=Please%20Don%27t&IncludeItemTypes=Movie&IncludeItemTypes=Series&Recursive=true",
+                headers=AUTH,
+            )
+            assert resp.status == 200
+            payload = await resp.json()
+            names = [item["Name"] for item in payload["Items"]]
+            assert "Missing Movie" in names
+            search_urls = [url for method, url, *_ in client.session_fake.calls if "/api/v1/search?" in url]
+            assert search_urls
+            assert all("%27" in url for url in search_urls)
+            assert all("'" not in url.split("?", 1)[-1] for url in search_urls)
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_show_heavy_search_still_includes_a_movie(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            resp = await client.get(
+                "/Items?searchTerm=crowded&IncludeItemTypes=Movie&IncludeItemTypes=Series&Recursive=true",
+                headers=AUTH,
+            )
+            names = [item["Name"] for item in (await resp.json())["Items"]]
+            assert "Missing Movie" in names
+            assert "Show 0" in names
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_video_search_does_not_repeat_suggestions(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            resp = await client.get(
+                "/Items?searchTerm=missing&ExcludeItemTypes=Movie&ExcludeItemTypes=Episode"
+                "&ExcludeItemTypes=TvChannel&MediaTypes=Video&Recursive=true",
+                headers=AUTH,
+            )
+            payload = await resp.json()
+            assert [item["Name"] for item in payload["Items"]] == ["Local"]
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_stub_posters_are_portrait(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            movie = await (await client.get(f"/Items/{MOVIE}", headers=AUTH)).json()
+            series = await (await client.get(f"/Items/{SERIES}", headers=AUTH)).json()
+            assert movie["PrimaryImageAspectRatio"] == 2 / 3
+            assert series["PrimaryImageAspectRatio"] == 2 / 3
         finally:
             await client.close()
     run(body())
@@ -251,6 +352,9 @@ def test_series_lists_seasons_without_specials(gate_file, tmp_path):
             resp = await client.get(f"/Shows/{SERIES}/Seasons", headers=AUTH)
             payload = await resp.json()
             assert [item["IndexNumber"] for item in payload["Items"]] == [1, 2]
+            assert [item["Name"] for item in payload["Items"]] == ["Season 1", "Season 2"]
+            assert payload["Items"][0]["Overview"].startswith("Season 1 is already in the library.")
+            assert payload["Items"][1]["Overview"].startswith("Press Play to Request Season 2.")
         finally:
             await client.close()
     run(body())
@@ -261,12 +365,21 @@ def test_episode_list_has_one_playable_item(gate_file, tmp_path):
         client = await open_client(gate_file, tmp_path)
         try:
             bare = await client.get(f"/Shows/{SERIES}/Episodes", headers=AUTH)
-            assert (await bare.json())["Items"] == []
+            series_items = (await bare.json())["Items"]
+            assert len(series_items) == 1
+            assert series_items[0]["Id"] == SERIES_EPISODE
+            assert series_items[0]["Name"] == "Request Series"
             resp = await client.get(f"/Shows/{SERIES}/Episodes?seasonId={SEASON}", headers=AUTH)
             items = (await resp.json())["Items"]
             assert len(items) == 1
             assert items[0]["Id"] == EPISODE
             assert items[0]["Name"] == "Request Season 2"
+            started = await client.get(
+                f"/Shows/{SERIES}/Episodes?startItemId={EPISODE}",
+                headers=AUTH,
+            )
+            started_items = (await started.json())["Items"]
+            assert [item["Id"] for item in started_items] == [EPISODE]
         finally:
             await client.close()
     run(body())
@@ -391,7 +504,7 @@ def test_missing_title_overview_asks_to_press_play(gate_file, tmp_path):
             )
             assert "A missing movie." in movie["Overview"]
             assert series["Overview"].startswith(
-                "This show is not in the library yet. Press Play to request it."
+                "This show is not in the library yet. Press Play to request the entire series."
             )
             assert "A missing show." in series["Overview"]
             poster = await client.get(f"/Items/{MOVIE}/Images/Primary", headers=AUTH)
@@ -429,13 +542,46 @@ def test_next_up_for_a_stub_series_is_empty(gate_file, tmp_path):
     run(body())
 
 
-def test_series_play_is_rejected(gate_file, tmp_path):
+def test_series_play_requests_remaining_seasons(gate_file, tmp_path):
     async def body():
         client = await open_client(gate_file, tmp_path)
         try:
-            resp = await client.get(f"/Videos/{SERIES}/stream.mp4", headers=AUTH)
-            assert resp.status == 404
-            assert client.session_fake.requests == []
+            resp = await client.get(f"/Videos/{SERIES_EPISODE}/stream.mp4", headers=AUTH)
+            assert resp.status == 200
+            assert client.session_fake.requests[-1][1] == {
+                "mediaType": "tv", "mediaId": 1399, "seasons": [2],
+            }
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_partial_show_keeps_season_state_separate(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            series = await (await client.get(f"/Items/{PARTIAL}", headers=AUTH)).json()
+            assert series["Overview"].startswith(
+                "This show is not in the library yet. Press Play to request the entire series."
+            )
+            seasons = await (await client.get(f"/Shows/{PARTIAL}/Seasons", headers=AUTH)).json()
+            by_number = {item["IndexNumber"]: item for item in seasons["Items"]}
+            assert by_number[2]["Name"] == "Season 2"
+            assert by_number[2]["Overview"].startswith("Press Play to Request Season 2.")
+            assert by_number[3]["Name"] == "Season 3"
+            assert by_number[3]["Overview"].startswith(
+                "Season 3 is not available yet but it has been requested and is coming soon!"
+            )
+            resp = await client.get(f"/Videos/{ids.make(ids.EPISODE, 30474, 2)}/stream", headers=AUTH)
+            assert resp.status == 200
+            assert client.session_fake.requests[-1][1] == {
+                "mediaType": "tv", "mediaId": 30474, "seasons": [2],
+            }
+            series_play = await client.get(f"/Videos/{PARTIAL}/stream.mp4", headers=AUTH)
+            assert series_play.status == 200
+            assert client.session_fake.requests[-1][1] == {
+                "mediaType": "tv", "mediaId": 30474, "seasons": [2],
+            }
         finally:
             await client.close()
     run(body())
