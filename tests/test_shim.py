@@ -67,6 +67,9 @@ class FakeSession:
         if "/api/v1/search?" in url:
             if self.search_status != 200:
                 return FakeResponse(self.search_status, {"message": "down"})
+            # Seerr rejects '+' used as a space in the query string.
+            if "+" in url.split("?", 1)[-1]:
+                return FakeResponse(400, {"message": "Parameter 'query' must be url encoded."})
             return FakeResponse(200, {"results": [
                 {"id": 603, "mediaType": "movie", "title": "Owned", "mediaInfo": {"status": 5}, "posterPath": None},
                 {"id": 999001, "mediaType": "movie", "title": "Missing Movie", "posterPath": None},
@@ -90,11 +93,25 @@ class FakeSession:
             tmdb = int(url.rsplit("/", 1)[-1])
             status = 5 if tmdb == 603 else None
             info = {"status": status} if status else None
-            return FakeResponse(200, {"id": tmdb, "title": "Missing Movie", "mediaInfo": info, "posterPath": None})
+            overview = "A missing movie."
+            requests = []
+            if tmdb == 999002:
+                status = 2
+                requests = [{"status": 1}]
+            if status:
+                info = {"status": status, "requests": requests}
+            return FakeResponse(200, {
+                "id": tmdb,
+                "title": "Missing Movie",
+                "overview": overview,
+                "mediaInfo": info,
+                "posterPath": None,
+            })
         if "/api/v1/tv/" in url and "/season/" not in url:
             return FakeResponse(200, {
                 "id": 1399,
                 "name": "Missing Show",
+                "overview": "A missing show.",
                 "posterPath": None,
                 "seasons": [
                     {"seasonNumber": 0, "name": "Specials"},
@@ -176,6 +193,27 @@ def test_search_adds_missing_titles_only(gate_file, tmp_path):
             assert "Missing Show" in names
             assert "Owned" not in names
             assert payload["TotalRecordCount"] == 3
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_search_percent_encodes_spaces(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            resp = await client.get(
+                "/Items?searchTerm=missing%20movie&IncludeItemTypes=Movie&Recursive=true",
+                headers=AUTH,
+            )
+            assert resp.status == 200
+            payload = await resp.json()
+            names = [item["Name"] for item in payload["Items"]]
+            assert "Missing Movie" in names
+            search_urls = [url for method, url, *_ in client.session_fake.calls if "/api/v1/search?" in url]
+            assert search_urls
+            assert all("query=missing%20movie" in url for url in search_urls)
+            assert all("+" not in url.split("?", 1)[-1] for url in search_urls)
         finally:
             await client.close()
     run(body())
@@ -330,7 +368,62 @@ def test_ancestors_returns_a_list(gate_file, tmp_path):
             detail = await client.get(f"/Items/{MOVIE}", headers=AUTH)
             payload = await detail.json()
             assert payload["People"] == []
-            assert payload["MediaSources"] == []
+            assert payload["MediaSources"][0]["Container"] == "mp4"
+            series = await client.get(f"/Items/{SERIES}", headers=AUTH)
+            assert "MediaSources" not in await series.json()
+            theme = await client.get(f"/Items/{MOVIE}/ThemeMedia", headers=AUTH)
+            theme_payload = await theme.json()
+            assert theme_payload["OwnerId"] == MOVIE
+            assert theme_payload["ThemeSongsResult"]["Items"] == []
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_missing_title_overview_asks_to_press_play(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            movie = await (await client.get(f"/Items/{MOVIE}", headers=AUTH)).json()
+            series = await (await client.get(f"/Items/{SERIES}", headers=AUTH)).json()
+            assert movie["Overview"].startswith(
+                "This movie is not in the library yet. Press Play to request it."
+            )
+            assert "A missing movie." in movie["Overview"]
+            assert series["Overview"].startswith(
+                "This show is not in the library yet. Press Play to request it."
+            )
+            assert "A missing show." in series["Overview"]
+            poster = await client.get(f"/Items/{MOVIE}/Images/Primary", headers=AUTH)
+            assert poster.status == 200
+            assert poster.headers["Content-Type"] == "image/jpeg"
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_requested_movie_says_coming_soon(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            movie_id = ids.make(ids.MOVIE, 999002)
+            movie = await (await client.get(f"/Items/{movie_id}", headers=AUTH)).json()
+            assert movie["Overview"].startswith(
+                "This movie is not available yet but it has been requested and is coming soon!"
+            )
+            assert "waiting for approval" in movie["Overview"]
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_next_up_for_a_stub_series_is_empty(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            resp = await client.get(f"/Shows/NextUp?SeriesId={SERIES}", headers=AUTH)
+            assert resp.status == 200
+            assert (await resp.json())["Items"] == []
         finally:
             await client.close()
     run(body())

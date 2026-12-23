@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import time
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import aiohttp
 from aiohttp import web
@@ -22,6 +22,7 @@ ID_QUERY_KEYS = {
 }
 AVAILABLE = {4, 5}  # partially available, available
 PENDING = {2, 3}    # pending, processing
+IMAGE_TAG = "inline2"
 STUB_LIMIT = 5
 SEERR_TIMEOUT = 1.5
 CACHE_SECONDS = 20
@@ -184,7 +185,8 @@ class App:
             return hit[1]
         status, payload = await self.seerr(
             "GET",
-            "/api/v1/search?" + urlencode({"query": term, "page": 1}),
+            # Seerr rejects '+' for spaces. Percent-encode the query instead.
+            "/api/v1/search?" + urlencode({"query": term, "page": 1}, quote_via=quote),
             timeout=SEERR_TIMEOUT,
         )
         results = []
@@ -248,12 +250,72 @@ def season_status(details, season):
     return info.get("status")
 
 
-def status_label(status):
-    if status in PENDING:
-        return "Requested"
-    if status in AVAILABLE:
-        return "Available"
-    return "Press play to request"
+def requested(details, season=None):
+    if season:
+        return season_status(details, season) in PENDING
+    if media_status(details) in PENDING:
+        return True
+    for row in (details.get("mediaInfo") or {}).get("seasons") or []:
+        if row.get("status") in PENDING:
+            return True
+    return False
+
+
+def _request_seasons(req):
+    numbers = []
+    for row in req.get("seasons") or []:
+        number = row.get("seasonNumber") if isinstance(row, dict) else row
+        if isinstance(number, int) and number > 0:
+            numbers.append(number)
+    return numbers
+
+
+def request_status_text(details, season=None):
+    """Short Seerr state for a title that is already requested."""
+    info = details.get("mediaInfo") or {}
+    requests = []
+    for req in info.get("requests") or []:
+        seasons = _request_seasons(req)
+        if season and seasons and season not in seasons:
+            continue
+        requests.append(req)
+    statuses = [req.get("status") for req in requests]
+    media = season_status(details, season) if season else media_status(details)
+    if 1 in statuses:
+        return "The request is waiting for approval."
+    if 4 in statuses and media in PENDING:
+        return "The request failed."
+    if media == 3 or 2 in statuses:
+        if season:
+            return f"Season {season} was approved and is being processed."
+        season_numbers = sorted({n for req in requests for n in _request_seasons(req)})
+        if len(season_numbers) == 1:
+            return f"Season {season_numbers[0]} was approved and is being processed."
+        if season_numbers:
+            listed = ", ".join(str(n) for n in season_numbers)
+            return f"Seasons {listed} were approved and are being processed."
+        return "The request was approved and is being processed."
+    if media == 2:
+        return "The request is waiting for approval."
+    return "The request is in progress."
+
+
+def library_notice(kind, details, season=None):
+    noun = "movie" if kind == ids.MOVIE else "show"
+    if requested(details, season):
+        notice = (
+            f"This {noun} is not available yet but it has been requested and is coming soon!"
+        )
+        return notice + " " + request_status_text(details, season)
+    return f"This {noun} is not in the library yet. Press Play to request it."
+
+
+def prefixed_overview(kind, details, season=None):
+    notice = library_notice(kind, details, season)
+    overview = (details.get("overview") or "").strip()
+    if overview:
+        return notice + "\n\n" + overview
+    return notice
 
 
 def user_data(item_id):
@@ -274,8 +336,8 @@ def base_dto(item_id, name, item_type, server_id, details=None):
         "ServerId": server_id,
         "Id": item_id,
         "Type": item_type,
-        "ImageTags": {"Primary": "a11e5ee7"},
-        "BackdropImageTags": ["a11e5ee7"] if details.get("backdropPath") else [],
+        "ImageTags": {"Primary": IMAGE_TAG},
+        "BackdropImageTags": [IMAGE_TAG] if details.get("backdropPath") else [],
         "UserData": user_data(item_id),
         "ProviderIds": {"Tmdb": str(details.get("id") or "")},
         "Overview": details.get("overview") or "",
@@ -291,11 +353,38 @@ def base_dto(item_id, name, item_type, server_id, details=None):
         "Tags": [],
         "RemoteTrailers": [],
         "ExternalUrls": [],
-        "MediaSources": [],
-        "MediaStreams": [],
         "Chapters": [],
         "LockedFields": [],
     }
+    return dto
+
+
+def media_source(item_id):
+    ticks = int(render.VIDEO_SECONDS * 10_000_000)
+    return {
+        "Protocol": "File",
+        "Id": item_id,
+        "Path": f"/videos/{item_id}/stream.mp4",
+        "Type": "Default",
+        "Container": "mp4",
+        "Name": "Request status",
+        "IsRemote": False,
+        "RunTimeTicks": ticks,
+        "SupportsDirectPlay": True,
+        "SupportsDirectStream": True,
+        "SupportsTranscoding": False,
+        "DefaultAudioStreamIndex": 1,
+        "MediaStreams": [
+            {"Codec": "h264", "Type": "Video", "Index": 0, "Width": 1280, "Height": 720, "DisplayTitle": "720p H264"},
+            {"Codec": "aac", "Type": "Audio", "Index": 1, "Channels": 2, "DisplayTitle": "AAC stereo"},
+        ],
+    }
+
+
+def attach_source(dto):
+    source = media_source(dto["Id"])
+    dto["MediaSources"] = [source]
+    dto["MediaStreams"] = source["MediaStreams"]
     return dto
 
 
@@ -307,8 +396,9 @@ def movie_dto(tmdb_id, details, server_id):
         "MediaType": "Video",
         "RunTimeTicks": int(render.VIDEO_SECONDS * 10_000_000),
         "CanDownload": False,
+        "Overview": prefixed_overview(ids.MOVIE, details),
     })
-    return dto
+    return attach_source(dto)
 
 
 def series_dto(tmdb_id, details, server_id):
@@ -319,6 +409,7 @@ def series_dto(tmdb_id, details, server_id):
         "IsFolder": True,
         "ChildCount": len(seasons),
         "Status": "Continuing" if details.get("inProduction") else "Ended",
+        "Overview": prefixed_overview(ids.SERIES, details),
     })
     return dto
 
@@ -338,13 +429,13 @@ def season_dto(tmdb_id, season, details, server_id):
         "SeriesName": title_of(details),
         "ChildCount": 1,
         "ParentId": ids.make(ids.SERIES, tmdb_id),
+        "Overview": prefixed_overview(ids.SERIES, details, season),
     })
     return dto
 
 
 def episode_dto(tmdb_id, season, details, server_id):
     item_id = ids.make(ids.EPISODE, tmdb_id, season)
-    label = status_label(season_status(details, season))
     dto = base_dto(item_id, f"Request Season {season}", "Episode", server_id, details)
     dto.update({
         "IsFolder": False,
@@ -355,12 +446,12 @@ def episode_dto(tmdb_id, season, details, server_id):
         "SeasonId": ids.make(ids.SEASON, tmdb_id, season),
         "SeriesName": title_of(details),
         "SeasonName": f"Season {season}",
-        "Overview": label,
+        "Overview": library_notice(ids.SERIES, details, season),
         "RunTimeTicks": int(render.VIDEO_SECONDS * 10_000_000),
         "CanDownload": False,
         "ParentId": ids.make(ids.SEASON, tmdb_id, season),
     })
-    return dto
+    return attach_source(dto)
 
 
 def wanted_types(query):
@@ -599,18 +690,12 @@ async def handle_image(app, request, item_id):
     if query.get("maxheight", "").isdigit():
         height = height or int(query["maxheight"])
     art = await app.art_bytes(details.get("posterPath") or details.get("backdropPath"))
-    if kind == ids.EPISODE:
-        subtitle = status_label(season_status(details, season))
-        title = f"Season {season}"
-    elif kind == ids.SEASON:
-        subtitle = status_label(season_status(details, season))
-        title = f"Season {season}"
+    if "backdrop" in request.path.lower():
+        image = render.dim_image(art)
     else:
-        subtitle = status_label(media_status(details) if kind == ids.MOVIE else None)
-        if kind == ids.SERIES and media_status(details) in PENDING:
-            subtitle = "Requested"
-        title = title_of(details)
-    image = render.poster_image(title, subtitle, art)
+        season_no = season if kind in (ids.SEASON, ids.EPISODE) else None
+        banner = "Coming soon!" if requested(details, season_no) else "Request me!"
+        image = render.poster_image(banner, art)
     if width or height:
         image = render._fit(image, width, height)
     quality = int(query["quality"]) if query.get("quality", "").isdigit() else 90
@@ -618,25 +703,7 @@ async def handle_image(app, request, item_id):
 
 
 def playback_payload(item_id, session_id):
-    ticks = int(render.VIDEO_SECONDS * 10_000_000)
-    source = {
-        "Protocol": "File",
-        "Id": item_id,
-        "Path": f"/videos/{item_id}/stream.mp4",
-        "Type": "Default",
-        "Container": "mp4",
-        "Name": "Request status",
-        "IsRemote": False,
-        "RunTimeTicks": ticks,
-        "SupportsDirectPlay": True,
-        "SupportsDirectStream": True,
-        "SupportsTranscoding": False,
-        "MediaStreams": [
-            {"Codec": "h264", "Type": "Video", "Index": 0, "Width": 1280, "Height": 720},
-            {"Codec": "aac", "Type": "Audio", "Index": 1, "Channels": 2},
-        ],
-    }
-    return {"MediaSources": [source], "PlaySessionId": session_id}
+    return {"MediaSources": [media_source(item_id)], "PlaySessionId": session_id}
 
 
 async def handle_playback_info(app, request, item_id):
@@ -800,6 +867,10 @@ async def dispatch(request):
             return await handle_seasons(app, request, parts[1])
         if lower_parts[2] == "episodes":
             return await handle_episodes(app, request, parts[1])
+    # Next Up is /Shows/NextUp?SeriesId=<stub>. Jellyfin ignores an unknown
+    # series id and returns the user's real Next Up row.
+    if request.method == "GET" and lower_parts == ["shows", "nextup"] and ids.mentions_fake(query.get("seriesid") or ""):
+        return await empty_list(app, request)
 
     if lower_parts[:1] == ["items"] and len(lower_parts) == 3 and lower_parts[2] == "playbackinfo" and ids.is_fake(parts[1]):
         return await handle_playback_info(app, request, parts[1])
@@ -819,8 +890,18 @@ async def dispatch(request):
             "ancestors", "specialfeatures", "localtrailers", "additionalparts",
         }:
             return web.json_response([])
+        if lower_parts[-1] == "thememedia":
+            # The web client reads ThemeSongsResult.Items and OwnerId.
+            empty = {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
+            owner = next((part for part in parts if ids.is_fake(part)), "")
+            return web.json_response({
+                "OwnerId": owner,
+                "ThemeVideosResult": empty,
+                "ThemeSongsResult": empty,
+                "SoundtrackSongsResult": empty,
+            })
         if lower_parts[-1] in {
-            "similar", "thememedia", "collections", "intros", "mediasegments",
+            "similar", "collections", "intros", "mediasegments",
         } or lower.startswith("/mediasegments/"):
             return await empty_list(app, request)
         if lower_parts[0] in {"userplayeditems", "userfavoriteitems"}:

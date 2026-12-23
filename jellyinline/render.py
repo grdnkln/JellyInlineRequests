@@ -63,28 +63,44 @@ def _fit(image, width, height):
     return image.resize((width, height), Image.Resampling.LANCZOS)
 
 
-def poster_image(title, subtitle, art_bytes=None):
-    canvas = Image.new("RGB", POSTER, (18, 22, 32))
+def _canvas(size, art_bytes, fallback):
+    canvas = Image.new("RGB", size, fallback)
     if art_bytes:
         try:
             art = Image.open(io.BytesIO(art_bytes)).convert("RGB")
-            art = _fit(art, POSTER[0], POSTER[1])
-            canvas.paste(art, (0, 0))
+            canvas.paste(_fit(art, size[0], size[1]), (0, 0))
         except Exception:
             pass
-    overlay = Image.new("RGBA", POSTER, (0, 0, 0, 0))
-    draw = ImageDraw.Draw(overlay)
-    draw.rectangle((0, 430, POSTER[0], POSTER[1]), fill=(8, 10, 16, 220))
-    canvas = canvas.convert("RGBA")
-    canvas.alpha_composite(overlay)
+    return canvas
+
+
+def dim_image(art_bytes=None, size=BACKDROP):
+    """Cover the whole frame with a dim overlay."""
+    canvas = _canvas(size, art_bytes, (12, 14, 20)).convert("RGBA")
+    canvas.alpha_composite(Image.new("RGBA", size, (0, 0, 0, 150)))
+    return canvas.convert("RGB")
+
+
+def poster_image(banner, art_bytes=None):
+    """Dim the whole poster and put the request state in the center."""
+    canvas = dim_image(art_bytes, POSTER).convert("RGBA")
     draw = ImageDraw.Draw(canvas)
-    title_font = _font(28, bold=True)
-    sub_font = _font(22)
-    y = 444
-    for line in _wrap(draw, title, title_font, POSTER[0] - 32)[:2]:
-        draw.text((16, y), line, font=title_font, fill=(255, 255, 255, 255))
-        y += 32
-    draw.text((16, 548), subtitle, font=sub_font, fill=(120, 190, 255, 255))
+    font = _font(44, bold=True)
+    lines = _wrap(draw, banner, font, POSTER[0] - 48)
+    heights = []
+    widths = []
+    for line in lines:
+        box = draw.textbbox((0, 0), line, font=font)
+        widths.append(box[2] - box[0])
+        heights.append(box[3] - box[1])
+    gap = 8
+    total = sum(heights) + gap * (len(lines) - 1)
+    y = (POSTER[1] - total) // 2
+    for line, width, height in zip(lines, widths, heights):
+        x = (POSTER[0] - width) // 2
+        draw.text((x + 2, y + 2), line, font=font, fill=(0, 0, 0, 180))
+        draw.text((x, y), line, font=font, fill=(255, 255, 255, 255))
+        y += height + gap
     return canvas.convert("RGB")
 
 
