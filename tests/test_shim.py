@@ -4,7 +4,7 @@ import json
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from jellyinline import ids
+from jellyinline import ids, render
 from jellyinline.app import build_app
 from jellyinline.gate import requests_open
 
@@ -230,6 +230,7 @@ async def open_client(gate_file, tmp_path):
         "seerr_key": "key",
         "gate": str(gate_file),
         "dry_run": False,
+        "import_users": True,
         "cache": str(tmp_path / "cache"),
         "server_id": "srv",
     }
@@ -551,6 +552,99 @@ def test_closed_gate_sends_nothing(gate_file, tmp_path):
             assert resp.status == 200
             assert client.session_fake.requests == []
             assert client.session_fake.import_calls == 0
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_requested_play_shows_seerr_status_without_a_linked_user(gate_file, tmp_path, monkeypatch):
+    seen = []
+    original = render.video_path
+
+    def capture(cache, title, lines, art, fmt="mp4"):
+        seen.append(list(lines))
+        return original(cache, title, lines, art, fmt)
+
+    monkeypatch.setattr(render, "video_path", capture)
+
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            client.app["shim"].settings["import_users"] = False
+            client.session_fake.users.clear()
+            movie_id = ids.make(ids.MOVIE, 999002)
+            resp = await client.get(f"/Videos/{movie_id}/stream.mp4", headers=AUTH)
+            assert resp.status == 200
+            assert client.session_fake.requests == []
+            assert client.session_fake.import_calls == 0
+            assert seen
+            assert "coming soon" in seen[-1][0]
+            assert "waiting for approval" in seen[-1][0]
+
+            season = await client.get(
+                f"/Videos/{ids.make(ids.EPISODE, 30474, 3)}/stream.mp4",
+                headers=AUTH,
+            )
+            assert season.status == 200
+            assert client.session_fake.requests == []
+            assert "Season 3" in seen[-1][0]
+            assert "coming soon" in seen[-1][0]
+            assert "being processed" in seen[-1][0]
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_unlinked_user_still_gets_the_status_video(gate_file, tmp_path, monkeypatch):
+    seen = []
+    original = render.video_path
+
+    def capture(cache, title, lines, art, fmt="mp4"):
+        seen.append(list(lines))
+        return original(cache, title, lines, art, fmt)
+
+    monkeypatch.setattr(render, "video_path", capture)
+
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            client.app["shim"].settings["import_users"] = False
+            client.session_fake.users.clear()
+            resp = await client.get(f"/Videos/{MOVIE}/stream.mp4", headers=AUTH)
+            assert resp.status == 200
+            assert resp.headers["Content-Type"] == "video/mp4"
+            assert len(await resp.read()) > 100
+            assert client.session_fake.import_calls == 0
+            assert client.session_fake.requests == []
+            assert seen[-1] == ["Sorry, the request didn't go through. Try again later."]
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_successful_request_thanks_the_viewer(gate_file, tmp_path, monkeypatch):
+    seen = []
+    original = render.video_path
+
+    def capture(cache, title, lines, art, fmt="mp4"):
+        seen.append(list(lines))
+        return original(cache, title, lines, art, fmt)
+
+    monkeypatch.setattr(render, "video_path", capture)
+
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            movie = await client.get(f"/Videos/{MOVIE}/stream.mp4", headers=AUTH)
+            assert movie.status == 200
+            assert seen[-1] == [
+                "Thanks for requesting the movie! It will be downloaded soon. Check back later."
+            ]
+            show = await client.get(f"/Videos/{EPISODE}/stream.mp4", headers=AUTH)
+            assert show.status == 200
+            assert seen[-1] == [
+                "Thanks for requesting the show! It will be downloaded soon. Check back later."
+            ]
         finally:
             await client.close()
     run(body())

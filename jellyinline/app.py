@@ -120,9 +120,12 @@ class App:
 
     async def jellyfin_json(self, request, path):
         status, _, body = await self.jellyfin(request, "GET", path)
-        if status != 200:
+        if status != 200 or not body:
             return status, None
-        return status, json.loads(body) if body else None
+        try:
+            return status, json.loads(body)
+        except Exception:
+            return status, None
 
     async def current_user(self, request):
         if not _token(request):
@@ -166,6 +169,12 @@ class App:
             return payload
         if status != 404 or not create:
             return None
+        # Seerr imports from the Jellyfin server it is connected to. An id
+        # from another server, such as jellyfin2, is not found there, and
+        # Seerr still saves a blank user. Leave that account uncreated.
+        if not self.settings.get("import_users", True):
+            LOG.info("seerr has no account for jellyfin user %s", jid)
+            return None
         async with self.lock_for("import:" + jid):
             status, payload = await self.seerr("GET", f"/api/v1/user/jellyfin/{jid}")
             if status == 200 and payload:
@@ -181,6 +190,7 @@ class App:
             status, payload = await self.seerr("GET", f"/api/v1/user/jellyfin/{jid}")
             if status == 200 and payload:
                 return payload
+            LOG.warning("import of jellyfin user %s did not link an account", jid)
             return None
 
     async def cached_search(self, term):
@@ -490,6 +500,25 @@ def library_notice(kind, details, season=None):
         )
         return notice + " " + request_status_text(details, season)
     return f"This {noun} is not in the library yet. Press Play to request it."
+
+
+def existing_play_message(media_type, details, season=None):
+    """Status line when Play does not need to submit a new request."""
+    if media_type == "tv" and season:
+        if season_status(details, season) in AVAILABLE or requested(details, season):
+            return library_notice(ids.SEASON, details, season)
+        return None
+    if media_type == "tv":
+        if series_coming_soon(details):
+            return library_notice(ids.SERIES, details)
+        if media_status(details) in AVAILABLE and not requestable_seasons(details):
+            return "This show is already in the library."
+        return None
+    if media_status(details) in AVAILABLE or requested(details):
+        if media_status(details) in AVAILABLE:
+            return "This movie is already in the library."
+        return library_notice(ids.MOVIE, details)
+    return None
 
 
 def prefixed_overview(kind, details, season=None):
@@ -1097,6 +1126,18 @@ def play_target(item_id):
 
 async def submit_request(app, request, media_type, tmdb_id, season):
     """Return a short status line. Submits at most once per title and season."""
+    try:
+        return await submit_request_body(app, request, media_type, tmdb_id, season)
+    except Exception:
+        LOG.exception("request failed")
+        return REQUEST_FAILED
+
+
+async def submit_request_body(app, request, media_type, tmdb_id, season):
+    details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
+    existing = existing_play_message(media_type, details, season)
+    if existing:
+        return existing
     if app.settings["dry_run"]:
         return "Dry run. This request was not sent."
     if not requests_open(app.settings["gate"]):
@@ -1106,15 +1147,18 @@ async def submit_request(app, request, media_type, tmdb_id, season):
         return "Sign in again, then press play."
     seerr_user = await app.seerr_user(user["Id"], create=True)
     if not seerr_user:
-        return "The request could not be sent."
+        return REQUEST_FAILED
     seerr_id = seerr_user.get("id")
     if seerr_id is None:
-        return "The request could not be sent."
+        return REQUEST_FAILED
     key = f"req:{seerr_id}:{media_type}:{tmdb_id}:{season or 0}"
     async with app.lock_for(key):
         if key in app.submitted:
             return "Already requested."
         details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
+        existing = existing_play_message(media_type, details, season)
+        if existing:
+            return existing
         body = {"mediaType": media_type, "mediaId": tmdb_id}
         if media_type == "tv" and season:
             status = season_status(details, season)
@@ -1145,16 +1189,22 @@ async def submit_request(app, request, media_type, tmdb_id, season):
         if code in (200, 201):
             app.submitted.add(key)
             app.forget_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id)
-            if payload and payload.get("status") == 1:
-                return "Request sent. Waiting for approval."
-            return "Request sent."
+            return request_thanks(media_type)
         if code == 409:
             app.submitted.add(key)
             return "Already requested."
         if code == 202:
             return "Those seasons are already requested or available."
         LOG.warning("request failed: %s %s", code, payload)
-        return "The request could not be sent."
+        return REQUEST_FAILED
+
+
+REQUEST_FAILED = "Sorry, the request didn't go through. Try again later."
+
+
+def request_thanks(media_type):
+    noun = "movie" if media_type == "movie" else "show"
+    return f"Thanks for requesting the {noun}! It will be downloaded soon. Check back later."
 
 
 def play_title(details, media_type, season):
@@ -1184,7 +1234,7 @@ async def prewarm_video(app, item_id, fmt=None):
     details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
     art = await app.art_bytes(details.get("backdropPath") or details.get("posterPath"))
     formats = (fmt,) if fmt in ("mp4", "webm") else ("mp4", "webm")
-    lines = [message, "Play this again to refresh the status."]
+    lines = [message]
     title = play_title(details, media_type, season)
     for one in formats:
         await asyncio.to_thread(
@@ -1205,19 +1255,33 @@ async def handle_stream(app, request, item_id):
     if not target:
         return web.Response(status=404)
     media_type, tmdb_id, season = target
-    details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
-    message = await submit_request(app, request, media_type, tmdb_id, season)
-    art = await app.art_bytes(details.get("backdropPath") or details.get("posterPath"))
+    details = {}
+    message = REQUEST_FAILED
+    try:
+        details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
+        message = await submit_request(app, request, media_type, tmdb_id, season)
+        LOG.info("play %s %s season %s: %s", media_type, tmdb_id, season or 0, message)
+    except Exception:
+        LOG.exception("status lookup failed")
+    art = None
+    try:
+        art = await app.art_bytes(details.get("backdropPath") or details.get("posterPath"))
+    except Exception:
+        LOG.exception("status art failed")
     fmt = "webm" if request.path.lower().endswith(".webm") else "mp4"
-    path = await asyncio.to_thread(
-        render.video_path,
-        app.settings["cache"],
-        play_title(details, media_type, season),
-        [message, "Play this again to refresh the status."],
-        art,
-        fmt,
-    )
-    return range_file(request, path, "video/webm" if fmt == "webm" else "video/mp4")
+    try:
+        path = await asyncio.to_thread(
+            render.video_path,
+            app.settings["cache"],
+            play_title(details, media_type, season),
+            [message],
+            art,
+            fmt,
+        )
+        return range_file(request, path, "video/webm" if fmt == "webm" else "video/mp4")
+    except Exception:
+        LOG.exception("status video failed")
+        return web.Response(status=503, text="The status video could not be prepared.")
 
 
 def range_file(request, path, content_type="video/mp4"):
@@ -1354,6 +1418,7 @@ def load_settings():
         "seerr_key": os.environ["SEERR_API_KEY"],
         "gate": os.environ.get("GATE_FILE", "/gate/seerr-gate.yml"),
         "dry_run": os.environ.get("REQUEST_DRY_RUN", "") == "1",
+        "import_users": os.environ.get("SEERR_IMPORT_USERS", "1") != "0",
         "cache": os.environ.get("CACHE_DIR", "/tmp/jellyinline"),
         "server_id": os.environ.get("JELLYFIN_SERVER_ID", ""),
     }

@@ -83,16 +83,16 @@ def _canvas(size, art_bytes, fallback):
     return canvas
 
 
-def dim_image(art_bytes=None, size=BACKDROP):
+def dim_image(art_bytes=None, size=BACKDROP, shade=150):
     """Cover the whole frame with a dim overlay."""
     canvas = _canvas(size, art_bytes, (12, 14, 20)).convert("RGBA")
-    canvas.alpha_composite(Image.new("RGBA", size, (0, 0, 0, 150)))
+    canvas.alpha_composite(Image.new("RGBA", size, (0, 0, 0, shade)))
     return canvas.convert("RGB")
 
 
 def poster_image(banner, art_bytes=None):
     """Dim the whole poster and put the request state in the center."""
-    canvas = dim_image(art_bytes, POSTER).convert("RGBA")
+    canvas = dim_image(art_bytes, POSTER, shade=185).convert("RGBA")
     draw = ImageDraw.Draw(canvas)
     font = _font(44, bold=True)
     lines = _wrap(draw, banner, font, POSTER[0] - 48)
