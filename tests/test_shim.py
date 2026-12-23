@@ -4,9 +4,9 @@ import json
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
 
-from jellyinline import ids, render
-from jellyinline.app import build_app
-from jellyinline.gate import requests_open
+from jellyinlinerequests import ids, render
+from jellyinlinerequests.app import build_app
+from jellyinlinerequests.gate import requests_open
 
 
 MOVIE = ids.make(ids.MOVIE, 999001)

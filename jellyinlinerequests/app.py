@@ -12,10 +12,10 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
-from jellyinline import ids, render
-from jellyinline.gate import requests_open
+from jellyinlinerequests import ids, render
+from jellyinlinerequests.gate import requests_open
 
-LOG = logging.getLogger("jellyinline")
+LOG = logging.getLogger("jellyinlinerequests")
 
 SEARCH_KEYS = {"searchterm"}
 ID_QUERY_KEYS = {
@@ -1107,7 +1107,7 @@ async def handle_playback_info(app, request, item_id):
             profile = body.get("DeviceProfile") or {}
     fmt = playback_format(profile if isinstance(profile, dict) else {})
     schedule_prewarm(app, item_id, fmt)
-    return web.json_response(playback_payload(ids.normalize(item_id), "jellyinline", fmt))
+    return web.json_response(playback_payload(ids.normalize(item_id), "jellyinlinerequests", fmt))
 
 
 def play_target(item_id):
@@ -1419,7 +1419,7 @@ def load_settings():
         "gate": os.environ.get("GATE_FILE", "/gate/seerr-gate.yml"),
         "dry_run": os.environ.get("REQUEST_DRY_RUN", "") == "1",
         "import_users": os.environ.get("SEERR_IMPORT_USERS", "1") != "0",
-        "cache": os.environ.get("CACHE_DIR", "/tmp/jellyinline"),
+        "cache": os.environ.get("CACHE_DIR", "/tmp/jellyinlinerequests"),
         "server_id": os.environ.get("JELLYFIN_SERVER_ID", ""),
     }
 
