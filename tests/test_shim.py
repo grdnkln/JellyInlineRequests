@@ -392,8 +392,60 @@ def test_playback_info_does_not_request(gate_file, tmp_path):
             resp = await client.post(f"/Items/{MOVIE}/PlaybackInfo", headers=AUTH)
             assert resp.status == 200
             payload = await resp.json()
-            assert payload["MediaSources"][0]["Container"] == "mp4"
+            source = payload["MediaSources"][0]
+            assert source["Container"] == "mp4"
+            assert source["MediaStreams"][0]["Profile"] == "Baseline"
+            # Jellyfin for Android rejects PlaybackInfo when these are absent.
+            for key in (
+                "ReadAtNativeFramerate", "IgnoreDts", "IgnoreIndex", "GenPtsInput",
+                "IsInfiniteStream", "RequiresOpening", "RequiresClosing",
+                "RequiresLooping", "SupportsProbing", "HasSegments",
+            ):
+                assert source[key] is False
+            assert source["TranscodingSubProtocol"] == "http"
+            for stream in source["MediaStreams"]:
+                for key in (
+                    "IsInterlaced", "IsForced", "IsHearingImpaired", "IsOriginal",
+                    "IsExternal", "IsTextSubtitleStream", "SupportsExternalStream",
+                ):
+                    assert stream[key] is False
+                assert stream["IsDefault"] is True
             assert client.session_fake.requests == []
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_playback_info_uses_vp9_when_the_client_cannot_play_h264(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            resp = await client.post(
+                f"/Items/{MOVIE}/PlaybackInfo",
+                headers=AUTH,
+                json={
+                    "DeviceProfile": {
+                        "DirectPlayProfiles": [
+                            {
+                                "Type": "Video",
+                                "Container": "webm",
+                                "VideoCodec": "vp8,vp9",
+                                "AudioCodec": "opus,vorbis",
+                            }
+                        ]
+                    }
+                },
+            )
+            assert resp.status == 200
+            source = (await resp.json())["MediaSources"][0]
+            assert source["Container"] == "webm"
+            assert source["MediaStreams"][0]["Codec"] == "vp9"
+            assert source["Path"].endswith(".webm")
+            video = await client.get(f"/Videos/{MOVIE}/stream.webm", headers=AUTH)
+            assert video.status == 200
+            assert video.headers["Content-Type"] == "video/webm"
+            assert len(await video.read()) > 100
+            assert client.session_fake.requests[-1][1] == {"mediaType": "movie", "mediaId": 999001}
         finally:
             await client.close()
     run(body())
@@ -403,6 +455,15 @@ def test_play_requests_once(gate_file, tmp_path):
     async def body():
         client = await open_client(gate_file, tmp_path)
         try:
+            # The Android player direct-plays Protocol File as /stream?static=true.
+            dashed = f"{MOVIE[:8]}-{MOVIE[8:12]}-{MOVIE[12:16]}-{MOVIE[16:20]}-{MOVIE[20:]}"
+            android = await client.get(
+                f"/Videos/{dashed}/stream?static=true&mediaSourceId={MOVIE}",
+                headers=AUTH,
+            )
+            assert android.status == 200
+            assert android.headers["Content-Type"] == "video/mp4"
+            assert len(await android.read()) > 100
             first = await client.get(f"/Videos/{MOVIE}/stream.mp4", headers=AUTH)
             assert first.status == 200
             assert first.headers["Content-Type"] == "video/mp4"

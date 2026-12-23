@@ -8,7 +8,7 @@ A stub id starts with `a11e5ee7`. The rest of the id is the kind, the season, an
 
 ## Play
 
-Opening a stub does not create a request. The request is sent when the client fetches the video. The response is a short MP4 with the title and the Seerr status.
+Opening a stub does not create a request. The request is sent when the client fetches the video. The response is a short status video with the title and the Seerr status. Clients that can play H.264 get an MP4. Clients whose playback profile cannot play H.264 get a VP9 WebM.
 
 - Movies: Play requests the movie.
 - Shows: Play on the series requests every season that is not already requested or available. Each season contains one item, `Request Season N`. Play on that season, or on that item, requests only that season.

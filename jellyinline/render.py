@@ -11,6 +11,7 @@ from PIL import Image, ImageDraw, ImageFont
 POSTER = (400, 600)
 BACKDROP = (1280, 720)
 VIDEO_SECONDS = 8
+ENCODE_VERSION = "compat2"
 
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -138,31 +139,49 @@ def jpeg_bytes(image, quality=90):
     return buf.getvalue()
 
 
-def video_path(cache_dir, title, lines, art_bytes=None):
+def video_path(cache_dir, title, lines, art_bytes=None, fmt="mp4"):
+    if fmt not in ("mp4", "webm"):
+        raise ValueError(f"unsupported video format: {fmt}")
     os.makedirs(cache_dir, exist_ok=True)
     key = hashlib.sha256(
-        (title + "\n" + "\n".join(lines)).encode() + (art_bytes or b"")[:64]
+        (ENCODE_VERSION + "\n" + fmt + "\n" + title + "\n" + "\n".join(lines)).encode()
+        + (art_bytes or b"")[:64]
     ).hexdigest()
-    dest = os.path.join(cache_dir, key + ".mp4")
+    dest = os.path.join(cache_dir, key + "." + fmt)
     if os.path.isfile(dest) and os.path.getsize(dest) > 0:
         return dest
     frame = frame_image(title, lines, art_bytes)
     fd, png = tempfile.mkstemp(suffix=".png", dir=cache_dir)
     os.close(fd)
-    tmp = dest + ".part.mp4"
+    tmp = dest + ".part." + fmt
     try:
         frame.save(png, format="PNG")
-        subprocess.run(
-            [
-                "ffmpeg", "-y",
-                "-loop", "1", "-i", png,
+        command = [
+            "ffmpeg", "-y",
+            "-loop", "1", "-framerate", "25", "-i", png,
+        ]
+        if fmt == "webm":
+            # Some browsers, including LibreWolf without an H.264 decoder, play VP9.
+            command += [
+                "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-b:v", "0", "-crf", "34",
+                "-deadline", "realtime", "-cpu-used", "8",
+                "-c:a", "libopus", "-b:a", "64k",
+            ]
+        else:
+            # Baseline, no B-frames: the previous High-profile file used an edit
+            # list and negative timestamps, which some players reject.
+            command += [
                 "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
-                "-c:v", "libx264", "-tune", "stillimage", "-pix_fmt", "yuv420p",
-                "-c:a", "aac", "-shortest",
-                "-t", str(VIDEO_SECONDS),
+                "-c:v", "libx264", "-profile:v", "baseline", "-level", "3.1",
+                "-pix_fmt", "yuv420p", "-bf", "0",
+                "-c:a", "aac", "-ac", "2", "-ar", "44100",
                 "-movflags", "+faststart",
-                tmp,
-            ],
+                "-avoid_negative_ts", "make_zero",
+            ]
+        command += ["-shortest", "-t", str(VIDEO_SECONDS), tmp]
+        subprocess.run(
+            command,
             check=True,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

@@ -433,25 +433,115 @@ def base_dto(item_id, name, item_type, server_id, details=None):
     return dto
 
 
-def media_source(item_id):
+def _csv(raw):
+    return {part.strip().lower() for part in (raw or "").split(",") if part.strip()}
+
+
+def profile_supports(profile, container, codec):
+    for entry in profile.get("DirectPlayProfiles") or []:
+        if (entry.get("Type") or "").lower() != "video":
+            continue
+        containers = _csv(entry.get("Container"))
+        codecs = _csv(entry.get("VideoCodec"))
+        if container in containers and (not codecs or codec in codecs):
+            return True
+    return False
+
+
+def playback_format(profile):
+    """Pick a file the client can direct play.
+
+    A missing profile keeps the H.264 file. A profile that cannot play H.264
+    gets VP9, which LibreWolf and other builds without an H.264 decoder accept.
+    """
+    if not profile:
+        return "mp4"
+    if profile_supports(profile, "mp4", "h264"):
+        return "mp4"
+    if profile_supports(profile, "webm", "vp9"):
+        return "webm"
+    return "mp4"
+
+
+def media_stream(**fields):
+    """Fields the Kotlin SDK requires on every MediaStream.
+
+    Jellyfin for Android deserializes PlaybackInfo with kotlinx. Missing
+    non-null fields fail the parse, and the player never requests the video.
+    """
+    stream = {
+        "IsInterlaced": False,
+        "IsDefault": True,
+        "IsForced": False,
+        "IsHearingImpaired": False,
+        "IsOriginal": False,
+        "IsExternal": False,
+        "IsTextSubtitleStream": False,
+        "SupportsExternalStream": False,
+        "VideoRange": "SDR",
+        "VideoRangeType": "SDR",
+    }
+    stream.update(fields)
+    return stream
+
+
+def media_source(item_id, fmt="mp4"):
     ticks = int(render.VIDEO_SECONDS * 10_000_000)
+    if fmt == "webm":
+        container = "webm"
+        streams = [
+            media_stream(
+                Codec="vp9", Type="Video", Index=0,
+                Width=1280, Height=720, DisplayTitle="720p VP9",
+                PixelFormat="yuv420p",
+            ),
+            media_stream(
+                Codec="opus", Type="Audio", Index=1,
+                Channels=2, SampleRate=48000, DisplayTitle="Opus stereo",
+                VideoRange="Unknown", VideoRangeType="Unknown",
+            ),
+        ]
+    else:
+        container = "mp4"
+        streams = [
+            media_stream(
+                Codec="h264", Type="Video", Index=0,
+                Width=1280, Height=720, DisplayTitle="720p H264",
+                Profile="Baseline", Level=31, PixelFormat="yuv420p",
+                IsAVC=True,
+            ),
+            media_stream(
+                Codec="aac", Type="Audio", Index=1,
+                Channels=2, SampleRate=44100, Profile="LC",
+                DisplayTitle="AAC stereo",
+                VideoRange="Unknown", VideoRangeType="Unknown",
+            ),
+        ]
     return {
         "Protocol": "File",
         "Id": item_id,
-        "Path": f"/videos/{item_id}/stream.mp4",
+        "Path": f"/videos/{item_id}/stream.{container}",
         "Type": "Default",
-        "Container": "mp4",
+        "Container": container,
         "Name": "Request status",
         "IsRemote": False,
         "RunTimeTicks": ticks,
+        "ReadAtNativeFramerate": False,
+        "IgnoreDts": False,
+        "IgnoreIndex": False,
+        "GenPtsInput": False,
         "SupportsDirectPlay": True,
         "SupportsDirectStream": True,
         "SupportsTranscoding": False,
+        "IsInfiniteStream": False,
+        "RequiresOpening": False,
+        "RequiresClosing": False,
+        "RequiresLooping": False,
+        "SupportsProbing": False,
+        "TranscodingSubProtocol": "http",
+        "HasSegments": False,
         "DefaultAudioStreamIndex": 1,
-        "MediaStreams": [
-            {"Codec": "h264", "Type": "Video", "Index": 0, "Width": 1280, "Height": 720, "DisplayTitle": "720p H264"},
-            {"Codec": "aac", "Type": "Audio", "Index": 1, "Channels": 2, "DisplayTitle": "AAC stereo"},
-        ],
+        "MediaStreams": streams,
     }
 
 
@@ -823,8 +913,8 @@ async def handle_image(app, request, item_id):
     return web.Response(body=render.jpeg_bytes(image, quality), content_type="image/jpeg")
 
 
-def playback_payload(item_id, session_id):
-    return {"MediaSources": [media_source(item_id)], "PlaySessionId": session_id}
+def playback_payload(item_id, session_id, fmt="mp4"):
+    return {"MediaSources": [media_source(item_id, fmt)], "PlaySessionId": session_id}
 
 
 async def handle_playback_info(app, request, item_id):
@@ -832,7 +922,16 @@ async def handle_playback_info(app, request, item_id):
         return web.Response(status=404)
     if await app.current_user(request) is None:
         return web.Response(status=401)
-    return web.json_response(playback_payload(ids.normalize(item_id), "jellyinline"))
+    profile = {}
+    if request.can_read_body:
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        if isinstance(body, dict):
+            profile = body.get("DeviceProfile") or {}
+    fmt = playback_format(profile if isinstance(profile, dict) else {})
+    return web.json_response(playback_payload(ids.normalize(item_id), "jellyinline", fmt))
 
 
 def play_target(item_id):
@@ -923,13 +1022,19 @@ async def handle_stream(app, request, item_id):
         title = f"{title} — Entire series"
     message = await submit_request(app, request, media_type, tmdb_id, season)
     art = await app.art_bytes(details.get("backdropPath") or details.get("posterPath"))
+    fmt = "webm" if request.path.lower().endswith(".webm") else "mp4"
     path = await asyncio.to_thread(
-        render.video_path, app.settings["cache"], title, [message, "Play this again to refresh the status."], art
+        render.video_path,
+        app.settings["cache"],
+        title,
+        [message, "Play this again to refresh the status."],
+        art,
+        fmt,
     )
-    return range_file(request, path)
+    return range_file(request, path, "video/webm" if fmt == "webm" else "video/mp4")
 
 
-def range_file(request, path):
+def range_file(request, path, content_type="video/mp4"):
     size = os.path.getsize(path)
     start, end = 0, size - 1
     status = 200
@@ -948,7 +1053,7 @@ def range_file(request, path):
     with open(path, "rb") as handle:
         handle.seek(start)
         body = handle.read(length)
-    resp = web.Response(status=status, body=body, content_type="video/mp4")
+    resp = web.Response(status=status, body=body, content_type=content_type)
     resp.headers["Accept-Ranges"] = "bytes"
     resp.headers["Content-Length"] = str(length)
     if status == 206:
@@ -1017,7 +1122,8 @@ async def dispatch(request):
         leaf = lower_parts[-1]
         if leaf.startswith("stream") or leaf.endswith(".m3u8") or leaf.endswith(".ts"):
             if request.method == "HEAD":
-                return web.Response(content_type="video/mp4")
+                kind = "video/webm" if leaf.endswith(".webm") else "video/mp4"
+                return web.Response(content_type=kind)
             return await handle_stream(app, request, parts[1])
 
     # Detail-page extras that would otherwise 404 and bounce some clients back.
