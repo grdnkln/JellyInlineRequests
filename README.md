@@ -18,7 +18,7 @@ Opening a stub does not create a request. The request is sent when the client fe
 - If Seerr has no account for the Jellyfin user id, a new request is not sent and the status video says the request didn't go through. jellyfin2 uses this path, because its user ids are not the ids Seerr stores.
 - A successful request thanks the viewer and says the title will be downloaded soon.
 - Play on a title or season that is already requested still shows the Coming soon message and the current Seerr status. That lookup does not need a linked Seerr account.
-- If the disk gate is closed, Play sends nothing.
+- If the disk gate is closed, Play sends nothing. The status video shows the stuffed-server graphic and says requests are closed until a little room opens up.
 
 ## Environment
 

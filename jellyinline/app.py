@@ -1141,7 +1141,7 @@ async def submit_request_body(app, request, media_type, tmdb_id, season):
     if app.settings["dry_run"]:
         return "Dry run. This request was not sent."
     if not requests_open(app.settings["gate"]):
-        return "The server is full. Requests are closed."
+        return render.SERVER_FULL
     user = await app.current_user(request)
     if user is None:
         return "Sign in again, then press play."
@@ -1221,7 +1221,7 @@ def known_play_message(app):
     if app.settings["dry_run"]:
         return "Dry run. This request was not sent."
     if not requests_open(app.settings["gate"]):
-        return "The server is full. Requests are closed."
+        return render.SERVER_FULL
     return None
 
 

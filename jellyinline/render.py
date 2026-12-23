@@ -16,10 +16,18 @@ VIDEO_SECONDS = 30
 # One frame covers the whole clip. The dry-run container is slow to encode
 # 30 seconds of 1080p frames, and a still card does not need more.
 VIDEO_FPS = "1/30"
-ENCODE_VERSION = "compat4"
+ENCODE_VERSION = "compat8"
+SERVER_FULL = "Sorry! The server is full. Requests are closed until a little room opens up."
+HERO_PATH = os.path.join(os.path.dirname(__file__), "stuffed-server.png")
+# Text is placed as if the hero were this size. The drawn hero is larger and
+# may overlap the heading slightly.
+HERO_LAYOUT = 640
+HERO_SIZE = 768
+CLOSED_BG = (28, 36, 47)
 
 _ENCODE_LOCKS = {}
 _ENCODE_GUARD = threading.Lock()
+_HERO = None
 
 _FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
@@ -113,7 +121,90 @@ def poster_image(banner, art_bytes=None):
     return canvas.convert("RGB")
 
 
+def fade_hero_edges(hero, card=CLOSED_BG):
+    """Keep the original RGB artwork and fade the square edges into the card."""
+    width, height = hero.size
+    faded = hero.copy()
+    source = hero.load()
+    dest = faded.load()
+    cx = (width - 1) * 0.50
+    cy = (height - 1) * 0.47
+    rx = width * 0.52
+    ry = height * 0.52
+    # Half the previous fade band, starting later so the fade finishes sooner.
+    inner = 0.81
+    outer = 0.92
+    for y in range(height):
+        dy = (y - cy) / ry
+        for x in range(width):
+            dx = (x - cx) / rx
+            distance = (dx * dx + dy * dy) ** 0.5
+            if distance <= inner:
+                continue
+            if distance >= outer:
+                amount = 1.0
+            else:
+                amount = (distance - inner) / (outer - inner)
+                amount = amount * amount * (3 - 2 * amount)
+            color = source[x, y]
+            dest[x, y] = tuple(
+                int(round(color[i] * (1 - amount) + card[i] * amount)) for i in range(3)
+            )
+    return faded
+
+
+def prepared_hero():
+    global _HERO
+    if _HERO is not None:
+        return _HERO or None
+    try:
+        hero = Image.open(HERO_PATH).convert("RGB")
+        hero = hero.resize((HERO_SIZE, HERO_SIZE), Image.Resampling.LANCZOS)
+        _HERO = fade_hero_edges(hero)
+    except Exception:
+        _HERO = False
+    return _HERO or None
+
+
+def closed_frame_image(message=SERVER_FULL):
+    """Centered full-server card with the stuffed-server graphic."""
+    canvas = Image.new("RGB", VIDEO, CLOSED_BG)
+    hero = prepared_hero()
+    draw = ImageDraw.Draw(canvas)
+    heading = "Sorry! The server is full."
+    lead = "Requests are closed until a little room opens up."
+    if message != SERVER_FULL:
+        heading = message
+        lead = ""
+    heading_font = _font(68, bold=True)
+    lead_font = _font(36)
+    heading_box = draw.textbbox((0, 0), heading, font=heading_font)
+    heading_height = heading_box[3] - heading_box[1]
+    lead_height = 0
+    if lead:
+        lead_box = draw.textbbox((0, 0), lead, font=lead_font)
+        lead_height = lead_box[3] - lead_box[1]
+    lead_gap = 22 if lead else 0
+    hero_gap = 40 if hero is not None else 0
+    text_height = heading_height + lead_gap + lead_height
+    block = (HERO_LAYOUT if hero is not None else 0) + hero_gap + text_height
+    layout_top = (VIDEO[1] - block) // 2
+    top = layout_top + (HERO_LAYOUT if hero is not None else 0) + hero_gap
+    if hero is not None:
+        hero_center = layout_top + HERO_LAYOUT // 2
+        hero_top = hero_center - HERO_SIZE // 2
+        canvas.paste(hero, ((VIDEO[0] - HERO_SIZE) // 2, hero_top))
+    center_x = VIDEO[0] // 2
+    draw.text((center_x, top + heading_height // 2), heading, font=heading_font, fill=(255, 255, 255), anchor="mm")
+    if lead:
+        lead_y = top + heading_height + lead_gap + lead_height // 2
+        draw.text((center_x, lead_y), lead, font=lead_font, fill=(209, 213, 219), anchor="mm")
+    return canvas
+
+
 def frame_image(title, lines, art_bytes=None):
+    if lines == [SERVER_FULL]:
+        return closed_frame_image(lines[0])
     canvas = Image.new("RGB", VIDEO, (12, 14, 20))
     if art_bytes:
         try:
@@ -160,10 +251,15 @@ def video_path(cache_dir, title, lines, art_bytes=None, fmt="mp4"):
     if fmt not in ("mp4", "webm"):
         raise ValueError(f"unsupported video format: {fmt}")
     os.makedirs(cache_dir, exist_ok=True)
-    key = hashlib.sha256(
-        (ENCODE_VERSION + "\n" + fmt + "\n" + title + "\n" + "\n".join(lines)).encode()
-        + (art_bytes or b"")[:64]
-    ).hexdigest()
+    # The closed-gate card ignores the title and the movie art, so every title
+    # can share one encoded clip.
+    if list(lines) == [SERVER_FULL]:
+        payload = (ENCODE_VERSION + "\n" + fmt + "\n" + SERVER_FULL).encode()
+        art_key = b""
+    else:
+        payload = (ENCODE_VERSION + "\n" + fmt + "\n" + title + "\n" + "\n".join(lines)).encode()
+        art_key = (art_bytes or b"")[:64]
+    key = hashlib.sha256(payload + art_key).hexdigest()
     dest = os.path.join(cache_dir, key + "." + fmt)
     if os.path.isfile(dest) and os.path.getsize(dest) > 0:
         return dest

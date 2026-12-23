@@ -543,7 +543,16 @@ def test_play_season_requests_that_season(gate_file, tmp_path):
     run(body())
 
 
-def test_closed_gate_sends_nothing(gate_file, tmp_path):
+def test_closed_gate_sends_nothing(gate_file, tmp_path, monkeypatch):
+    seen = []
+    original = render.video_path
+
+    def capture(cache, title, lines, art, fmt="mp4"):
+        seen.append((title, list(lines)))
+        return original(cache, title, lines, art, fmt)
+
+    monkeypatch.setattr(render, "video_path", capture)
+
     async def body():
         client = await open_client(gate_file, tmp_path)
         try:
@@ -552,9 +561,18 @@ def test_closed_gate_sends_nothing(gate_file, tmp_path):
             assert resp.status == 200
             assert client.session_fake.requests == []
             assert client.session_fake.import_calls == 0
+            assert seen[0][1] == [render.SERVER_FULL]
         finally:
             await client.close()
     run(body())
+
+
+def test_closed_gate_frame_is_centered_without_a_title():
+    image = render.closed_frame_image()
+    assert image.size == render.VIDEO
+    assert image.getpixel((40, 40)) == render.CLOSED_BG
+    hero = image.getpixel((render.VIDEO[0] // 2, 420))
+    assert hero != render.CLOSED_BG
 
 
 def test_requested_play_shows_seerr_status_without_a_linked_user(gate_file, tmp_path, monkeypatch):
