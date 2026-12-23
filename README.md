@@ -6,9 +6,11 @@ The service sits behind Traefik. Search requests, and any request whose path or 
 
 A stub id starts with `a11e5ee7`. The rest of the id is the kind, the season, and the TMDB id, so the shim does not keep a database.
 
+The details page carries Seerr metadata: tagline, parental rating, community rating, Rotten Tomatoes critic score, release date, tags, and links to IMDb, TMDB, TVDB, and the title homepage when those are available.
+
 ## Play
 
-Opening a stub does not create a request. The request is sent when the client fetches the video. The response is a short status video with the title and the Seerr status. Clients that can play H.264 get an MP4. Clients whose playback profile cannot play H.264 get a VP9 WebM.
+Opening a stub does not create a request. The request is sent when the client fetches the video. The response is a 30-second 1080p status video with the title and the Seerr status. Clients that can play H.264 get an MP4. Clients whose playback profile cannot play H.264 get a VP9 WebM. During a dry run the video is prepared when the details page opens, so Play does not wait on the first encode.
 
 - Movies: Play requests the movie.
 - Shows: Play on the series requests every season that is not already requested or available. Each season contains one item, `Request Season N`. Play on that season, or on that item, requests only that season.

@@ -87,7 +87,9 @@ class App:
         self.cache = {}
         self.locks = {}
         self.art = {}
+        self.details = {}
         self.submitted = set()
+        self.prewarm_tasks = set()
 
     def lock_for(self, key):
         lock = self.locks.get(key)
@@ -221,11 +223,20 @@ class App:
         return data
 
     async def media_details(self, kind, tmdb_id):
+        key = (kind, int(tmdb_id))
+        now = time.monotonic()
+        hit = self.details.get(key)
+        if hit and now - hit[0] < CACHE_SECONDS:
+            return hit[1]
         path = f"/api/v1/movie/{tmdb_id}" if kind == ids.MOVIE else f"/api/v1/tv/{tmdb_id}"
         status, payload = await self.seerr("GET", path)
         if status != 200:
             return None
+        self.details[key] = (now, payload)
         return payload
+
+    def forget_details(self, kind, tmdb_id):
+        self.details.pop((kind, int(tmdb_id)), None)
 
     def server_id(self):
         return self.settings.get("server_id") or ""
@@ -238,6 +249,104 @@ def title_of(details, fallback=""):
 def year_of(details):
     date = details.get("releaseDate") or details.get("firstAirDate") or ""
     return int(date[:4]) if len(date) >= 4 and date[:4].isdigit() else None
+
+
+def premiere_date(details):
+    raw = details.get("releaseDate") or details.get("firstAirDate") or ""
+    if len(raw) >= 10 and raw[4] == "-" and raw[7] == "-":
+        return raw[:10] + "T00:00:00.0000000Z"
+    return None
+
+
+def parental_rating(details):
+    """Canadian certification when Seerr has one, otherwise US, then any."""
+    found = {}
+    for row in ((details.get("contentRatings") or {}).get("results") or []):
+        rating = (row.get("rating") or "").strip()
+        country = row.get("iso_3166_1")
+        if country and rating:
+            found[country] = rating
+    for row in ((details.get("releases") or {}).get("results") or []):
+        country = row.get("iso_3166_1")
+        cert = (row.get("rating") or "").strip()
+        dates = row.get("release_dates") or []
+        theatrical = [
+            item for item in dates
+            if item.get("type") == 3 and (item.get("certification") or "").strip()
+        ]
+        pool = theatrical or [
+            item for item in dates if (item.get("certification") or "").strip()
+        ]
+        if not cert and pool:
+            cert = pool[0]["certification"].strip()
+        if country and cert:
+            found[country] = cert
+    for country in ("CA", "US"):
+        if found.get(country):
+            return found[country]
+    for rating in found.values():
+        if rating:
+            return rating
+    return None
+
+
+def critic_rating(details):
+    score = ((details.get("_ratings") or {}).get("rt") or {}).get("criticsScore")
+    if isinstance(score, (int, float)):
+        return score
+    return None
+
+
+def community_rating(details):
+    vote = details.get("voteAverage")
+    if isinstance(vote, (int, float)) and vote > 0:
+        return vote
+    score = ((details.get("_ratings") or {}).get("imdb") or {}).get("criticsScore")
+    if isinstance(score, (int, float)) and score > 0:
+        return score
+    return None
+
+
+def external_urls(kind, details):
+    urls = []
+    tmdb_id = details.get("id")
+    external = details.get("externalIds") or {}
+    imdb = details.get("imdbId") or external.get("imdbId")
+    if imdb:
+        urls.append({"Name": "IMDb", "Url": f"https://www.imdb.com/title/{imdb}"})
+    if tmdb_id:
+        path = "movie" if kind == ids.MOVIE else "tv"
+        urls.append({
+            "Name": "TheMovieDb",
+            "Url": f"https://www.themoviedb.org/{path}/{int(tmdb_id)}",
+        })
+    tvdb = external.get("tvdbId")
+    if tvdb:
+        urls.append({
+            "Name": "TheTVDB",
+            "Url": f"https://thetvdb.com/dereferrer/series/{tvdb}",
+        })
+    rt_url = ((details.get("_ratings") or {}).get("rt") or {}).get("url")
+    if rt_url:
+        urls.append({"Name": "Rotten Tomatoes", "Url": rt_url})
+    homepage = (details.get("homepage") or "").strip()
+    if homepage:
+        urls.append({"Name": "Homepage", "Url": homepage})
+    return urls
+
+
+def provider_ids(details):
+    external = details.get("externalIds") or {}
+    providers = {}
+    tmdb_id = details.get("id")
+    if tmdb_id:
+        providers["Tmdb"] = str(tmdb_id)
+    imdb = details.get("imdbId") or external.get("imdbId")
+    if imdb:
+        providers["Imdb"] = str(imdb)
+    if external.get("tvdbId"):
+        providers["Tvdb"] = str(external["tvdbId"])
+    return providers
 
 
 def media_status(details):
@@ -404,6 +513,11 @@ def user_data(item_id):
 
 def base_dto(item_id, name, item_type, server_id, details=None):
     details = details or {}
+    parsed = ids.parse(item_id)
+    kind = parsed[0] if parsed else ids.MOVIE
+    genres = [row.get("name") for row in details.get("genres") or [] if row.get("name")]
+    studios = details.get("networks") or details.get("productionCompanies") or []
+    tagline = (details.get("tagline") or "").strip()
     dto = {
         "Name": name,
         "ServerId": server_id,
@@ -412,21 +526,23 @@ def base_dto(item_id, name, item_type, server_id, details=None):
         "ImageTags": {"Primary": IMAGE_TAG},
         "BackdropImageTags": [IMAGE_TAG] if details.get("backdropPath") else [],
         "UserData": user_data(item_id),
-        "ProviderIds": {"Tmdb": str(details.get("id") or "")},
+        "ProviderIds": provider_ids(details),
         "Overview": details.get("overview") or "",
         "PrimaryImageAspectRatio": 2 / 3,
         "ProductionYear": year_of(details),
-        "PremiereDate": details.get("releaseDate") or details.get("firstAirDate"),
-        "CommunityRating": details.get("voteAverage"),
+        "PremiereDate": premiere_date(details),
+        "CommunityRating": community_rating(details),
+        "CriticRating": critic_rating(details),
+        "OfficialRating": parental_rating(details),
         "LocationType": "FileSystem",
         "People": [],
-        "Genres": [],
-        "GenreItems": [],
-        "Studios": [],
-        "Taglines": [],
-        "Tags": [],
+        "Genres": genres,
+        "GenreItems": [{"Name": genre} for genre in genres],
+        "Studios": [{"Name": row.get("name")} for row in studios if row.get("name")],
+        "Taglines": [tagline] if tagline else [],
+        "Tags": [row.get("name") for row in details.get("keywords") or [] if row.get("name")],
         "RemoteTrailers": [],
-        "ExternalUrls": [],
+        "ExternalUrls": external_urls(kind, details),
         "Chapters": [],
         "LockedFields": [],
     }
@@ -492,7 +608,7 @@ def media_source(item_id, fmt="mp4"):
         streams = [
             media_stream(
                 Codec="vp9", Type="Video", Index=0,
-                Width=1280, Height=720, DisplayTitle="720p VP9",
+                Width=1920, Height=1080, DisplayTitle="1080p VP9",
                 PixelFormat="yuv420p",
             ),
             media_stream(
@@ -506,8 +622,8 @@ def media_source(item_id, fmt="mp4"):
         streams = [
             media_stream(
                 Codec="h264", Type="Video", Index=0,
-                Width=1280, Height=720, DisplayTitle="720p H264",
-                Profile="Baseline", Level=31, PixelFormat="yuv420p",
+                Width=1920, Height=1080, DisplayTitle="1080p H264",
+                Profile="Baseline", Level=40, PixelFormat="yuv420p",
                 IsAVC=True,
             ),
             media_stream(
@@ -555,10 +671,14 @@ def attach_source(dto):
 def movie_dto(tmdb_id, details, server_id):
     item_id = ids.make(ids.MOVIE, tmdb_id)
     dto = base_dto(item_id, title_of(details), "Movie", server_id, details)
+    runtime = details.get("runtime")
+    ticks = int(render.VIDEO_SECONDS * 10_000_000)
+    if isinstance(runtime, (int, float)) and runtime > 0:
+        ticks = int(runtime * 60 * 10_000_000)
     dto.update({
         "IsFolder": False,
         "MediaType": "Video",
-        "RunTimeTicks": int(render.VIDEO_SECONDS * 10_000_000),
+        "RunTimeTicks": ticks,
         "CanDownload": False,
         "Overview": prefixed_overview(ids.MOVIE, details),
     })
@@ -778,6 +898,30 @@ async def details_for(app, kind, tmdb_id):
     return details
 
 
+async def with_ratings(app, kind, tmdb_id, details):
+    """Attach Rotten Tomatoes, and IMDb when Seerr has it, for the details page."""
+    key = f"ratings:{kind}:{tmdb_id}"
+    now = time.monotonic()
+    hit = app.cache.get(key)
+    if hit and now - hit[0] < CACHE_SECONDS:
+        ratings = hit[1]
+    else:
+        if kind == ids.MOVIE:
+            status, payload = await app.seerr(
+                "GET", f"/api/v1/movie/{int(tmdb_id)}/ratingscombined", timeout=8
+            )
+            ratings = payload if status == 200 and isinstance(payload, dict) else {}
+        else:
+            status, payload = await app.seerr(
+                "GET", f"/api/v1/tv/{int(tmdb_id)}/ratings", timeout=8
+            )
+            ratings = {"rt": payload} if status == 200 and isinstance(payload, dict) else {}
+        app.cache[key] = (now, ratings)
+    enriched = dict(details)
+    enriched["_ratings"] = ratings
+    return enriched
+
+
 async def dto_for(app, item_id, server_id):
     parsed = ids.parse(item_id)
     if not parsed:
@@ -786,6 +930,7 @@ async def dto_for(app, item_id, server_id):
     details = await details_for(app, kind, tmdb_id)
     if not details:
         return None
+    details = await with_ratings(app, kind, tmdb_id, details)
     if kind == ids.MOVIE:
         return movie_dto(tmdb_id, details, server_id)
     if kind == ids.SERIES:
@@ -832,6 +977,7 @@ async def handle_item(app, request, item_id):
     dto = await dto_for(app, item_id, server_id)
     if not dto:
         return web.Response(status=404, text="Not found")
+    schedule_prewarm(app, item_id)
     return web.json_response(dto)
 
 
@@ -931,6 +1077,7 @@ async def handle_playback_info(app, request, item_id):
         if isinstance(body, dict):
             profile = body.get("DeviceProfile") or {}
     fmt = playback_format(profile if isinstance(profile, dict) else {})
+    schedule_prewarm(app, item_id, fmt)
     return web.json_response(playback_payload(ids.normalize(item_id), "jellyinline", fmt))
 
 
@@ -997,6 +1144,7 @@ async def submit_request(app, request, media_type, tmdb_id, season):
         )
         if code in (200, 201):
             app.submitted.add(key)
+            app.forget_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id)
             if payload and payload.get("status") == 1:
                 return "Request sent. Waiting for approval."
             return "Request sent."
@@ -1009,24 +1157,62 @@ async def submit_request(app, request, media_type, tmdb_id, season):
         return "The request could not be sent."
 
 
+def play_title(details, media_type, season):
+    title = title_of(details, "Request")
+    if season:
+        return f"{title} — Season {season}"
+    if media_type == "tv":
+        return f"{title} — Entire series"
+    return title
+
+
+def known_play_message(app):
+    """Status text that can be drawn before Play, or None if Play decides it."""
+    if app.settings["dry_run"]:
+        return "Dry run. This request was not sent."
+    if not requests_open(app.settings["gate"]):
+        return "The server is full. Requests are closed."
+    return None
+
+
+async def prewarm_video(app, item_id, fmt=None):
+    message = known_play_message(app)
+    target = play_target(item_id)
+    if not message or not target:
+        return
+    media_type, tmdb_id, season = target
+    details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
+    art = await app.art_bytes(details.get("backdropPath") or details.get("posterPath"))
+    formats = (fmt,) if fmt in ("mp4", "webm") else ("mp4", "webm")
+    lines = [message, "Play this again to refresh the status."]
+    title = play_title(details, media_type, season)
+    for one in formats:
+        await asyncio.to_thread(
+            render.video_path, app.settings["cache"], title, lines, art, one
+        )
+
+
+def schedule_prewarm(app, item_id, fmt=None):
+    if known_play_message(app) is None or play_target(item_id) is None:
+        return
+    task = asyncio.create_task(prewarm_video(app, item_id, fmt))
+    app.prewarm_tasks.add(task)
+    task.add_done_callback(app.prewarm_tasks.discard)
+
+
 async def handle_stream(app, request, item_id):
     target = play_target(item_id)
     if not target:
         return web.Response(status=404)
     media_type, tmdb_id, season = target
     details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
-    title = title_of(details, "Request")
-    if season:
-        title = f"{title} — Season {season}"
-    elif media_type == "tv":
-        title = f"{title} — Entire series"
     message = await submit_request(app, request, media_type, tmdb_id, season)
     art = await app.art_bytes(details.get("backdropPath") or details.get("posterPath"))
     fmt = "webm" if request.path.lower().endswith(".webm") else "mp4"
     path = await asyncio.to_thread(
         render.video_path,
         app.settings["cache"],
-        title,
+        play_title(details, media_type, season),
         [message, "Play this again to refresh the status."],
         art,
         fmt,

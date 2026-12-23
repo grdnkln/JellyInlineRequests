@@ -101,6 +101,21 @@ class FakeSession:
             for jid in (body or {}).get("jellyfinUserIds") or []:
                 self.users[jid] = {"id": 9, "permissions": 32}
             return FakeResponse(201, [])
+        if "/api/v1/movie/" in url and url.rstrip("/").endswith("/ratingscombined"):
+            return FakeResponse(200, {
+                "rt": {
+                    "criticsScore": 13,
+                    "criticsRating": "Rotten",
+                    "url": "https://www.rottentomatoes.com/m/missing_movie",
+                },
+                "imdb": {"criticsScore": 4.6, "url": "https://www.imdb.com/title/tt1302067"},
+            })
+        if "/api/v1/tv/" in url and url.rstrip("/").endswith("/ratings"):
+            return FakeResponse(200, {
+                "criticsScore": 89,
+                "criticsRating": "Fresh",
+                "url": "https://www.rottentomatoes.com/tv/missing_show",
+            })
         if "/api/v1/movie/" in url:
             tmdb = int(url.rsplit("/", 1)[-1])
             status = 5 if tmdb == 603 else None
@@ -118,6 +133,26 @@ class FakeSession:
                 "overview": overview,
                 "mediaInfo": info,
                 "posterPath": None,
+                "tagline": "Life's a pic-a-nic.",
+                "releaseDate": "2010-12-17",
+                "voteAverage": 5.6,
+                "runtime": 80,
+                "imdbId": "tt1302067",
+                "homepage": "http://www.yogibear.com/",
+                "genres": [{"id": 35, "name": "Comedy"}, {"id": 16, "name": "Animation"}],
+                "keywords": [{"id": 1, "name": "picnic"}, {"id": 2, "name": "bear"}],
+                "productionCompanies": [{"name": "Sunswept Entertainment"}],
+                "externalIds": {"imdbId": "tt1302067"},
+                "releases": {
+                    "results": [{
+                        "iso_3166_1": "US",
+                        "release_dates": [{
+                            "certification": "PG",
+                            "type": 3,
+                            "release_date": "2010-12-17T00:00:00.000Z",
+                        }],
+                    }],
+                },
             })
         if "/api/v1/tv/" in url and "/season/" not in url:
             tmdb = int(url.rsplit("/", 1)[-1])
@@ -147,6 +182,20 @@ class FakeSession:
                 "name": "Missing Show",
                 "overview": "A missing show.",
                 "posterPath": None,
+                "tagline": "Winter is coming.",
+                "firstAirDate": "2011-04-17",
+                "voteAverage": 8.5,
+                "homepage": "https://www.hbo.com/game-of-thrones",
+                "genres": [{"id": 18, "name": "Drama"}],
+                "keywords": [{"id": 3, "name": "dragon"}],
+                "networks": [{"name": "HBO"}],
+                "externalIds": {"imdbId": "tt0944947", "tvdbId": 121361},
+                "contentRatings": {
+                    "results": [
+                        {"iso_3166_1": "US", "rating": "TV-MA"},
+                        {"iso_3166_1": "CA", "rating": "18+"},
+                    ],
+                },
                 "seasons": [
                     {"seasonNumber": 0, "name": "Specials"},
                     {"seasonNumber": 1, "name": "1"},
@@ -395,6 +444,9 @@ def test_playback_info_does_not_request(gate_file, tmp_path):
             source = payload["MediaSources"][0]
             assert source["Container"] == "mp4"
             assert source["MediaStreams"][0]["Profile"] == "Baseline"
+            assert source["RunTimeTicks"] == 30 * 10_000_000
+            assert source["MediaStreams"][0]["Width"] == 1920
+            assert source["MediaStreams"][0]["Height"] == 1080
             # Jellyfin for Android rejects PlaybackInfo when these are absent.
             for key in (
                 "ReadAtNativeFramerate", "IgnoreDts", "IgnoreIndex", "GenPtsInput",
@@ -549,6 +601,51 @@ def test_ancestors_returns_a_list(gate_file, tmp_path):
             theme_payload = await theme.json()
             assert theme_payload["OwnerId"] == MOVIE
             assert theme_payload["ThemeSongsResult"]["Items"] == []
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_details_include_seerr_metadata(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            movie = await (await client.get(f"/Items/{MOVIE}", headers=AUTH)).json()
+            assert movie["Taglines"] == ["Life's a pic-a-nic."]
+            assert movie["OfficialRating"] == "PG"
+            assert movie["CommunityRating"] == 5.6
+            assert movie["CriticRating"] == 13
+            assert movie["PremiereDate"].startswith("2010-12-17")
+            assert movie["Tags"] == ["picnic", "bear"]
+            assert movie["Genres"] == ["Comedy", "Animation"]
+            assert movie["Studios"] == [{"Name": "Sunswept Entertainment"}]
+            assert movie["ProviderIds"]["Imdb"] == "tt1302067"
+            assert movie["RunTimeTicks"] == 80 * 60 * 10_000_000
+            assert movie["MediaSources"][0]["RunTimeTicks"] == 30 * 10_000_000
+            assert movie["MediaSources"][0]["MediaStreams"][0]["Width"] == 1920
+            assert movie["MediaSources"][0]["MediaStreams"][0]["Height"] == 1080
+            names = [row["Name"] for row in movie["ExternalUrls"]]
+            assert names == ["IMDb", "TheMovieDb", "Rotten Tomatoes", "Homepage"]
+            series = await (await client.get(f"/Items/{SERIES}", headers=AUTH)).json()
+            assert series["Taglines"] == ["Winter is coming."]
+            assert series["OfficialRating"] == "18+"
+            assert series["CriticRating"] == 89
+            assert series["PremiereDate"].startswith("2011-04-17")
+            assert series["Tags"] == ["dragon"]
+            assert series["ProviderIds"]["Tvdb"] == "121361"
+            assert [row["Name"] for row in series["ExternalUrls"]] == [
+                "IMDb", "TheMovieDb", "TheTVDB", "Rotten Tomatoes", "Homepage",
+            ]
+            before = len(client.session_fake.calls)
+            search = await client.get(
+                "/Items?searchTerm=missing&IncludeItemTypes=Movie&Recursive=true",
+                headers=AUTH,
+            )
+            assert search.status == 200
+            assert not any("/ratings" in call[1] for call in client.session_fake.calls[before:])
+            rating_calls = [call[1] for call in client.session_fake.calls if "/ratings" in call[1]]
+            assert any(url.endswith("/movie/999001/ratingscombined") for url in rating_calls)
+            assert any(url.endswith("/tv/1399/ratings") for url in rating_calls)
         finally:
             await client.close()
     run(body())
