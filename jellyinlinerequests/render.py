@@ -16,7 +16,7 @@ VIDEO_SECONDS = 30
 # One frame covers the whole clip. The dry-run container is slow to encode
 # 30 seconds of 1080p frames, and a still card does not need more.
 VIDEO_FPS = "1/30"
-ENCODE_VERSION = "compat8"
+ENCODE_VERSION = "compat9"
 SERVER_FULL = "Sorry! The server is full. Requests are closed until a little room opens up."
 HERO_PATH = os.path.join(os.path.dirname(__file__), "stuffed-server.png")
 # Text is placed as if the hero were this size. The drawn hero is larger and

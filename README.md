@@ -16,8 +16,8 @@ Opening a stub does not create a request. The request is sent when the client fe
 - Shows: Play on the series requests every season that is not already requested or available. Each season contains one item, `Request Season N`. Play on that season, or on that item, requests only that season.
 - A user with no Seerr account is imported on that first Play, when `SEERR_IMPORT_USERS` is not `0`.
 - If Seerr has no account for the Jellyfin user id, a new request is not sent and the status video says the request didn't go through. jellyfin2 uses this path, because its user ids are not the ids Seerr stores.
-- A successful request thanks the viewer and says the title will be downloaded soon.
-- Play on a title or season that is already requested still shows the Coming soon message and the current Seerr status. That lookup does not need a linked Seerr account.
+- A successful request thanks the viewer, says the download will start soon, and asks them to check back later for status updates.
+- Play on a title or season that is already requested shows a Coming soon card with the request date, then the current Seerr status on the next line. The details blurb is one line with the same date and status. That lookup does not need a linked Seerr account.
 - If the disk gate is closed, Play sends nothing. The status video shows the stuffed-server graphic and says requests are closed until a little room opens up.
 
 ## Environment

@@ -124,9 +124,24 @@ class FakeSession:
             requests = []
             if tmdb == 999002:
                 status = 2
-                requests = [{"status": 1}]
+                requests = [{"status": 1, "createdAt": "2026-12-24T03:49:34.000Z"}]
+            if tmdb in (999003, 999004):
+                status = 3
+                requests = [{"status": 2, "createdAt": "2026-12-24T03:49:34.000Z"}]
             if status:
                 info = {"status": status, "requests": requests}
+            if tmdb == 999003:
+                info["downloadStatus"] = [{
+                    "status": "paused",
+                    "size": 1000,
+                    "sizeLeft": 590,
+                }]
+            if tmdb == 999004:
+                info["downloadStatus"] = [{
+                    "status": "downloading",
+                    "size": 1000,
+                    "sizeLeft": 420,
+                }]
             return FakeResponse(200, {
                 "id": tmdb,
                 "title": "Missing Movie",
@@ -173,6 +188,7 @@ class FakeSession:
                         "seasons": [],
                         "requests": [{
                             "status": 2,
+                            "createdAt": "2026-12-24T03:49:34.000Z",
                             "seasons": [{"seasonNumber": 3}],
                         }],
                     },
@@ -596,8 +612,8 @@ def test_requested_play_shows_seerr_status_without_a_linked_user(gate_file, tmp_
             assert client.session_fake.requests == []
             assert client.session_fake.import_calls == 0
             assert seen
-            assert "coming soon" in seen[-1][0]
-            assert "waiting for approval" in seen[-1][0]
+            assert seen[-1][0] == "Coming soon! This movie was requested on December 23, 2026."
+            assert seen[-1][1] == "The request is waiting for approval."
 
             season = await client.get(
                 f"/Videos/{ids.make(ids.EPISODE, 30474, 3)}/stream.mp4",
@@ -605,9 +621,8 @@ def test_requested_play_shows_seerr_status_without_a_linked_user(gate_file, tmp_
             )
             assert season.status == 200
             assert client.session_fake.requests == []
-            assert "Season 3" in seen[-1][0]
-            assert "coming soon" in seen[-1][0]
-            assert "being processed" in seen[-1][0]
+            assert seen[-1][0] == "Coming soon! Season 3 was requested on December 23, 2026."
+            assert seen[-1][1] == "Waiting for the download to start."
         finally:
             await client.close()
     run(body())
@@ -656,12 +671,14 @@ def test_successful_request_thanks_the_viewer(gate_file, tmp_path, monkeypatch):
             movie = await client.get(f"/Videos/{MOVIE}/stream.mp4", headers=AUTH)
             assert movie.status == 200
             assert seen[-1] == [
-                "Thanks for requesting the movie! It will be downloaded soon. Check back later."
+                "Thanks for requesting the movie! The download will start soon.",
+                "Check back later for status updates",
             ]
             show = await client.get(f"/Videos/{EPISODE}/stream.mp4", headers=AUTH)
             assert show.status == 200
             assert seen[-1] == [
-                "Thanks for requesting the show! It will be downloaded soon. Check back later."
+                "Thanks for requesting the show! The download will start soon.",
+                "Check back later for status updates",
             ]
         finally:
             await client.close()
@@ -792,9 +809,45 @@ def test_requested_movie_says_coming_soon(gate_file, tmp_path):
             movie_id = ids.make(ids.MOVIE, 999002)
             movie = await (await client.get(f"/Items/{movie_id}", headers=AUTH)).json()
             assert movie["Overview"].startswith(
-                "This movie is not available yet but it has been requested and is coming soon!"
+                "This movie is coming soon! It was requested on December 23, 2026. The request is waiting for approval."
             )
-            assert "waiting for approval" in movie["Overview"]
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_processing_movie_shows_download_progress(gate_file, tmp_path, monkeypatch):
+    seen = []
+    original = render.video_path
+
+    def capture(cache, title, lines, art, fmt="mp4"):
+        seen.append(list(lines))
+        return original(cache, title, lines, art, fmt)
+
+    monkeypatch.setattr(render, "video_path", capture)
+
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            movie_id = ids.make(ids.MOVIE, 999003)
+            movie = await (await client.get(f"/Items/{movie_id}", headers=AUTH)).json()
+            assert movie["Overview"].startswith(
+                "This movie is coming soon! It was requested on December 23, 2026."
+            )
+            assert "Download paused at 41%." in movie["Overview"]
+            assert "being processed" not in movie["Overview"]
+            resp = await client.get(f"/Videos/{movie_id}/stream.mp4", headers=AUTH)
+            assert resp.status == 200
+            assert client.session_fake.requests == []
+            assert seen[-1][0] == "Coming soon! This movie was requested on December 23, 2026."
+            assert seen[-1][1] == "Download paused at 41%."
+            movie_id = ids.make(ids.MOVIE, 999004)
+            movie = await (await client.get(f"/Items/{movie_id}", headers=AUTH)).json()
+            assert "Download is 58% complete." in movie["Overview"]
+            assert "Download downloading" not in movie["Overview"]
+            resp = await client.get(f"/Videos/{movie_id}/stream.mp4", headers=AUTH)
+            assert resp.status == 200
+            assert seen[-1][1] == "Download is 58% complete."
         finally:
             await client.close()
     run(body())
@@ -840,7 +893,7 @@ def test_partial_show_keeps_season_state_separate(gate_file, tmp_path):
             assert by_number[2]["Overview"].startswith("Press Play to Request Season 2.")
             assert by_number[3]["Name"] == "Season 3"
             assert by_number[3]["Overview"].startswith(
-                "Season 3 is not available yet but it has been requested and is coming soon!"
+                "Season 3 is coming soon! It was requested on December 23, 2026."
             )
             resp = await client.get(f"/Videos/{ids.make(ids.EPISODE, 30474, 2)}/stream", headers=AUTH)
             assert resp.status == 200

@@ -6,7 +6,9 @@ import logging
 import os
 import re
 import time
+from datetime import datetime
 from urllib.parse import quote, urlencode
+from zoneinfo import ZoneInfo
 
 import aiohttp
 from aiohttp import web
@@ -429,8 +431,86 @@ def _request_seasons(req):
     return numbers
 
 
-def request_status_text(details, season=None):
-    """Short Seerr state for a title that is already requested."""
+def download_progress_text(details, season=None):
+    """Download percentage and client status from Seerr, when a grab is underway."""
+    info = details.get("mediaInfo") or {}
+    rows = list(info.get("downloadStatus") or []) + list(info.get("downloadStatus4k") or [])
+    if season:
+        matched = []
+        for row in rows:
+            number = row.get("seasonNumber")
+            if number in (None, season):
+                matched.append(row)
+        if any(row.get("seasonNumber") == season for row in rows):
+            rows = [row for row in rows if row.get("seasonNumber") == season]
+        else:
+            rows = matched
+    parts = []
+    for row in rows:
+        parts.append(_download_row_text(row))
+    parts = [part for part in parts if part]
+    if len(parts) > 2:
+        return _download_group_text(rows)
+    return " ".join(parts)
+
+
+def _download_percent(row):
+    size = row.get("size") or 0
+    left = row.get("sizeLeft") or 0
+    if size <= 0:
+        return None
+    return int(round(max(0, min(size, size - left)) * 100 / size))
+
+
+def _download_row_text(row):
+    status = str(row.get("status") or "").strip().lower()
+    percent = _download_percent(row)
+    if status in ("", "downloading"):
+        if percent is None:
+            return "Download is in progress."
+        return f"Download is {percent}% complete."
+    if status == "paused":
+        if percent is None:
+            return "Download paused."
+        return f"Download paused at {percent}%."
+    if status in ("queued", "delay"):
+        return "Download queued."
+    if status == "warning":
+        if percent is None:
+            return "Download stalled."
+        return f"Download stalled at {percent}%."
+    if status == "completed":
+        return "Download is complete and being imported."
+    if status == "failed":
+        return "Download failed."
+    if percent is None:
+        return f"Download {status}."
+    return f"Download {status} at {percent}%."
+
+
+def _download_group_text(rows):
+    size = sum((row.get("size") or 0) for row in rows)
+    left = sum((row.get("sizeLeft") or 0) for row in rows)
+    statuses = sorted({str(row.get("status") or "").strip().lower() for row in rows if row.get("status")})
+    status = statuses[0] if len(statuses) == 1 else ""
+    count = len(rows)
+    percent = None
+    if size > 0:
+        percent = int(round(max(0, min(size, size - left)) * 100 / size))
+    if status in ("", "downloading"):
+        if percent is None:
+            return f"{count} downloads are in progress."
+        return f"{count} downloads are {percent}% complete."
+    if status == "paused":
+        if percent is None:
+            return f"{count} downloads paused."
+        return f"{count} downloads paused at {percent}%."
+    if percent is None:
+        return f"{count} downloads in progress."
+    return f"{count} downloads {percent}% complete."
+
+
+def matching_requests(details, season=None):
     info = details.get("mediaInfo") or {}
     requests = []
     for req in info.get("requests") or []:
@@ -438,25 +518,42 @@ def request_status_text(details, season=None):
         if season and seasons and season not in seasons:
             continue
         requests.append(req)
+    return requests
+
+
+def request_date_text(details, season=None):
+    """Local calendar date of the matching Seerr request."""
+    stamps = []
+    for req in matching_requests(details, season):
+        raw = req.get("createdAt")
+        if not raw:
+            continue
+        try:
+            stamp = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        stamps.append(stamp)
+    if not stamps:
+        return ""
+    local = min(stamps).astimezone(ZoneInfo("America/Toronto"))
+    return f"{local.strftime('%B')} {local.day}, {local.year}"
+
+
+def request_status_text(details, season=None):
+    """Short Seerr state for a title that is already requested."""
+    requests = matching_requests(details, season)
     statuses = [req.get("status") for req in requests]
     media = season_status(details, season) if season else media_status(details)
     if 1 in statuses:
         return "The request is waiting for approval."
     if 4 in statuses and media in PENDING:
         return "The request failed."
-    if media == 3 or 2 in statuses:
-        if season:
-            return f"Season {season} was approved and is being processed."
-        season_numbers = sorted({n for req in requests for n in _request_seasons(req)})
-        if len(season_numbers) == 1:
-            return f"Season {season_numbers[0]} was approved and is being processed."
-        if season_numbers:
-            listed = ", ".join(str(n) for n in season_numbers)
-            return f"Seasons {listed} were approved and are being processed."
-        return "The request was approved and is being processed."
     if media == 2:
         return "The request is waiting for approval."
-    return "The request is in progress."
+    progress = download_progress_text(details, season)
+    if progress:
+        return progress
+    return "Waiting for the download to start."
 
 
 def series_coming_soon(details):
@@ -476,48 +573,74 @@ def series_coming_soon(details):
     return False
 
 
+def coming_soon_subject(kind, season=None):
+    if season:
+        return f"Season {season}"
+    if kind == ids.SERIES:
+        return "This show"
+    return "This movie"
+
+
+def details_coming_soon(kind, details, season=None):
+    subject = coming_soon_subject(kind, season)
+    date = request_date_text(details, season)
+    status = request_status_text(details, season)
+    if date:
+        return f"{subject} is coming soon! It was requested on {date}. {status}"
+    return f"{subject} is coming soon! {status}"
+
+
+def play_coming_soon(kind, details, season=None):
+    if season:
+        noun = f"Season {season}"
+    elif kind == ids.SERIES:
+        noun = "This show"
+    else:
+        noun = "This movie"
+    date = request_date_text(details, season)
+    status = request_status_text(details, season)
+    if date:
+        headline = f"Coming soon! {noun} was requested on {date}."
+    else:
+        headline = f"Coming soon! {noun} was requested."
+    return headline + "\n" + status
+
+
 def library_notice(kind, details, season=None):
     if season:
         if season_status(details, season) in AVAILABLE:
             return f"Season {season} is already in the library."
         if requested(details, season):
-            notice = (
-                f"Season {season} is not available yet but it has been requested and is coming soon!"
-            )
-            return notice + " " + request_status_text(details, season)
+            return details_coming_soon(kind, details, season)
         return f"Press Play to Request Season {season}."
     noun = "movie" if kind == ids.MOVIE else "show"
     if kind == ids.SERIES:
         if series_coming_soon(details):
-            notice = (
-                "This show is not available yet but it has been requested and is coming soon!"
-            )
-            return notice + " " + request_status_text(details)
+            return details_coming_soon(kind, details)
         return "This show is not in the library yet. Press Play to request the entire series."
     if requested(details, season):
-        notice = (
-            f"This {noun} is not available yet but it has been requested and is coming soon!"
-        )
-        return notice + " " + request_status_text(details, season)
+        return details_coming_soon(kind, details, season)
     return f"This {noun} is not in the library yet. Press Play to request it."
 
 
 def existing_play_message(media_type, details, season=None):
     """Status line when Play does not need to submit a new request."""
     if media_type == "tv" and season:
-        if season_status(details, season) in AVAILABLE or requested(details, season):
+        if season_status(details, season) in AVAILABLE:
             return library_notice(ids.SEASON, details, season)
+        if requested(details, season):
+            return play_coming_soon(ids.SEASON, details, season)
         return None
     if media_type == "tv":
         if series_coming_soon(details):
-            return library_notice(ids.SERIES, details)
+            return play_coming_soon(ids.SERIES, details)
         if media_status(details) in AVAILABLE and not requestable_seasons(details):
             return "This show is already in the library."
         return None
     if media_status(details) in AVAILABLE or requested(details):
         if media_status(details) in AVAILABLE:
             return "This movie is already in the library."
-        return library_notice(ids.MOVIE, details)
+        return play_coming_soon(ids.MOVIE, details)
     return None
 
 
@@ -1204,7 +1327,10 @@ REQUEST_FAILED = "Sorry, the request didn't go through. Try again later."
 
 def request_thanks(media_type):
     noun = "movie" if media_type == "movie" else "show"
-    return f"Thanks for requesting the {noun}! It will be downloaded soon. Check back later."
+    return (
+        f"Thanks for requesting the {noun}! The download will start soon.\n"
+        "Check back later for status updates"
+    )
 
 
 def play_title(details, media_type, season):
@@ -1258,7 +1384,9 @@ async def handle_stream(app, request, item_id):
     details = {}
     message = REQUEST_FAILED
     try:
-        details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
+        kind = ids.MOVIE if media_type == "movie" else ids.SERIES
+        app.forget_details(kind, tmdb_id)
+        details = await app.media_details(kind, tmdb_id) or {}
         message = await submit_request(app, request, media_type, tmdb_id, season)
         LOG.info("play %s %s season %s: %s", media_type, tmdb_id, season or 0, message)
     except Exception:
@@ -1274,7 +1402,7 @@ async def handle_stream(app, request, item_id):
             render.video_path,
             app.settings["cache"],
             play_title(details, media_type, season),
-            [message],
+            message.split("\n"),
             art,
             fmt,
         )
