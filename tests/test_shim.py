@@ -1040,7 +1040,10 @@ def test_details_include_seerr_metadata(gate_file, tmp_path):
             assert movie["PremiereDate"].startswith("2010-12-17")
             assert movie["Tags"] == ["picnic", "bear"]
             assert movie["Genres"] == ["Comedy", "Animation"]
-            assert movie["Studios"] == [{"Name": "Sunswept Entertainment"}]
+            assert [row["Name"] for row in movie["GenreItems"]] == ["Comedy", "Animation"]
+            assert all(len(row["Id"]) == 32 for row in movie["GenreItems"])
+            assert movie["Studios"][0]["Name"] == "Sunswept Entertainment"
+            assert len(movie["Studios"][0]["Id"]) == 32
             assert movie["ProviderIds"]["Imdb"] == "tt1302067"
             assert movie["RunTimeTicks"] == 80 * 60 * 10_000_000
             assert movie["MediaSources"][0]["RunTimeTicks"] == 30 * 10_000_000
@@ -1153,6 +1156,9 @@ def test_next_up_for_a_stub_series_is_empty(gate_file, tmp_path):
             resp = await client.get(f"/Shows/NextUp?SeriesId={SERIES}", headers=AUTH)
             assert resp.status == 200
             assert (await resp.json())["Items"] == []
+            upcoming = await client.get(f"/Shows/Upcoming?parentId={SERIES}", headers=AUTH)
+            assert upcoming.status == 200
+            assert (await upcoming.json())["Items"] == []
         finally:
             await client.close()
     run(body())
@@ -1198,6 +1204,94 @@ def test_partial_show_keeps_season_state_separate(gate_file, tmp_path):
             assert client.session_fake.requests[-1][1] == {
                 "mediaType": "tv", "mediaId": 30474, "seasons": [2],
             }
+        finally:
+            await client.close()
+    run(body())
+
+
+def _assert_no_nulls(value, path="$"):
+    if value is None:
+        raise AssertionError(f"null at {path}")
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _assert_no_nulls(item, f"{path}.{key}")
+    elif isinstance(value, list):
+        for index, item in enumerate(value):
+            _assert_no_nulls(item, f"{path}[{index}]")
+
+
+def _assert_named_ids(rows, path):
+    for index, row in enumerate(rows):
+        assert row.get("Name"), f"{path}[{index}] missing Name"
+        assert isinstance(row.get("Id"), str) and len(row["Id"]) == 32, f"{path}[{index}] missing Id"
+
+
+SOURCE_FLAGS = (
+    "IsRemote", "ReadAtNativeFramerate", "IgnoreDts", "IgnoreIndex", "GenPtsInput",
+    "SupportsTranscoding", "SupportsDirectStream", "SupportsDirectPlay",
+    "IsInfiniteStream", "RequiresOpening", "RequiresClosing", "RequiresLooping",
+    "SupportsProbing", "HasSegments",
+)
+STREAM_FLAGS = (
+    "IsInterlaced", "IsDefault", "IsForced", "IsHearingImpaired", "IsOriginal",
+    "IsExternal", "IsTextSubtitleStream", "SupportsExternalStream",
+)
+
+
+def _assert_playable(item):
+    assert item["MediaType"] == "Video"
+    assert item["PlayAccess"] == "Full"
+    source = item["MediaSources"][0]
+    assert source["Protocol"] == "File"
+    assert source["Type"] == "Default"
+    assert source["TranscodingSubProtocol"] == "http"
+    for flag in SOURCE_FLAGS:
+        assert isinstance(source[flag], bool), flag
+    for stream in source["MediaStreams"]:
+        assert stream["Type"] in {"Video", "Audio"}
+        assert isinstance(stream["Index"], int)
+        for flag in STREAM_FLAGS:
+            assert isinstance(stream[flag], bool), flag
+
+
+def test_stub_responses_match_client_contracts(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            movie = await (await client.get(f"/Items/{MOVIE}", headers=AUTH)).json()
+            series = await (await client.get(f"/Items/{SERIES}", headers=AUTH)).json()
+            seasons = await (await client.get(f"/Shows/{SERIES}/Seasons", headers=AUTH)).json()
+            episodes = await (await client.get(
+                f"/Shows/{SERIES}/Episodes?seasonId={SEASON}", headers=AUTH,
+            )).json()
+            playback = await (await client.post(
+                f"/Items/{MOVIE}/PlaybackInfo", headers=AUTH, json={},
+            )).json()
+            for payload in (movie, series, seasons, episodes, playback):
+                _assert_no_nulls(payload)
+            for item in (movie, series, seasons["Items"][0], episodes["Items"][0]):
+                assert item["Id"] and item["Name"] and item["Type"]
+                assert item["UserData"]["ItemId"] == item["Id"]
+                assert item["UserData"]["Key"]
+                _assert_named_ids(item["GenreItems"], "GenreItems")
+                _assert_named_ids(item["Studios"], "Studios")
+            assert movie["MediaType"] == "Video"
+            assert series["MediaType"] == "Unknown"
+            assert seasons["Items"][0]["MediaType"] == "Unknown"
+            for envelope in (seasons, episodes):
+                assert envelope["StartIndex"] == 0
+                assert envelope["TotalRecordCount"] == len(envelope["Items"])
+            _assert_playable(movie)
+            _assert_playable(episodes["Items"][0])
+            assert playback["MediaSources"]
+            assert playback["PlaySessionId"]
+            _assert_playable({
+                "MediaType": "Video",
+                "PlayAccess": "Full",
+                "MediaSources": playback["MediaSources"],
+            })
+            similar = await (await client.get(f"/Items/{SERIES}/Similar", headers=AUTH)).json()
+            assert similar == {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
         finally:
             await client.close()
     run(body())

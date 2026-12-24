@@ -28,6 +28,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from datetime import datetime
 from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
@@ -841,6 +842,38 @@ def user_data(item_id):
     }
 
 
+def without_nulls(value):
+    """Drop nulls the way Jellyfin omits an unset field.
+
+    A present null is not the same as a missing field for every client.
+    Lists also drop null entries, which some TV clients reject outright.
+    """
+    if isinstance(value, dict):
+        return {key: without_nulls(item) for key, item in value.items() if item is not None}
+    if isinstance(value, list):
+        return [without_nulls(item) for item in value if item is not None]
+    return value
+
+
+def query_result(items):
+    """Jellyfin list envelope. StartIndex is required by the Kotlin SDK."""
+    return {"Items": items, "TotalRecordCount": len(items), "StartIndex": 0}
+
+
+def name_guid(kind, name):
+    """One GenreItems or Studios entry.
+
+    The Android TV SDK reads both lists as NameGuidPair, and Id is required.
+    A name-only object makes the details page fail to load. The id is a
+    stable UUID for the name, because these stubs have no Jellyfin genre
+    or studio item.
+    """
+    return {
+        "Name": name,
+        "Id": uuid.uuid5(uuid.NAMESPACE_URL, f"jellyinlinerequests:{kind}:{name}").hex,
+    }
+
+
 def base_dto(item_id, name, item_type, server_id, details=None):
     details = details or {}
     parsed = ids.parse(item_id)
@@ -850,6 +883,7 @@ def base_dto(item_id, name, item_type, server_id, details=None):
     tagline = (details.get("tagline") or "").strip()
     dto = {
         "Name": name,
+        "SortName": name,
         "ServerId": server_id,
         "Id": item_id,
         "Type": item_type,
@@ -867,8 +901,8 @@ def base_dto(item_id, name, item_type, server_id, details=None):
         "LocationType": "FileSystem",
         "People": [],
         "Genres": genres,
-        "GenreItems": [{"Name": genre} for genre in genres],
-        "Studios": [{"Name": row.get("name")} for row in studios if row.get("name")],
+        "GenreItems": [name_guid("genre", genre) for genre in genres],
+        "Studios": [name_guid("studio", row.get("name")) for row in studios if row.get("name")],
         "Taglines": [tagline] if tagline else [],
         "Tags": [row.get("name") for row in details.get("keywords") or [] if row.get("name")],
         "RemoteTrailers": [],
@@ -929,6 +963,7 @@ def media_stream(**fields):
         "SupportsExternalStream": False,
         "VideoRange": "SDR",
         "VideoRangeType": "SDR",
+        "AudioSpatialFormat": "None",
     }
     stream.update(fields)
     return stream
@@ -990,7 +1025,12 @@ def media_source(item_id, fmt="mp4"):
         "TranscodingSubProtocol": "http",
         "HasSegments": False,
         "DefaultAudioStreamIndex": 1,
+        "UseMostCompatibleTranscodingProfile": False,
+        "VideoType": "VideoFile",
         "MediaStreams": streams,
+        "MediaAttachments": [],
+        "Formats": [],
+        "RequiredHttpHeaders": {},
     }
 
 
@@ -998,6 +1038,9 @@ def attach_source(dto):
     source = media_source(dto["Id"])
     dto["MediaSources"] = [source]
     dto["MediaStreams"] = source["MediaStreams"]
+    dto["Container"] = source["Container"]
+    dto["VideoType"] = "VideoFile"
+    dto["PlayAccess"] = "Full"
     return dto
 
 
@@ -1015,7 +1058,7 @@ def movie_dto(tmdb_id, details, server_id):
         "CanDownload": False,
         "Overview": prefixed_overview(ids.MOVIE, details),
     })
-    return attach_source(dto)
+    return without_nulls(attach_source(dto))
 
 
 def series_dto(tmdb_id, details, server_id):
@@ -1025,10 +1068,11 @@ def series_dto(tmdb_id, details, server_id):
     dto.update({
         "IsFolder": True,
         "ChildCount": len(seasons),
+        "MediaType": "Unknown",
         "Status": "Continuing" if details.get("inProduction") else "Ended",
         "Overview": prefixed_overview(ids.SERIES, details),
     })
-    return dto
+    return without_nulls(dto)
 
 
 def season_dto(tmdb_id, season, details, server_id):
@@ -1041,9 +1085,10 @@ def season_dto(tmdb_id, season, details, server_id):
         "SeriesName": title_of(details),
         "ChildCount": 1,
         "ParentId": ids.make(ids.SERIES, tmdb_id),
+        "MediaType": "Unknown",
         "Overview": prefixed_overview(ids.SERIES, details, season),
     })
-    return dto
+    return without_nulls(dto)
 
 
 def episode_dto(tmdb_id, season, details, server_id):
@@ -1076,7 +1121,7 @@ def episode_dto(tmdb_id, season, details, server_id):
         dto["SeasonId"] = season_id
         dto["SeasonName"] = season_name
         dto["ParentIndexNumber"] = season
-    return attach_source(dto)
+    return without_nulls(attach_source(dto))
 
 
 def _csv_set(raw):
@@ -1500,7 +1545,7 @@ async def handle_seasons(app, request, series_id):
         if number <= 0:
             continue
         items.append(season_dto(parsed[2], number, details, server_id))
-    return web.json_response({"Items": items, "TotalRecordCount": len(items)})
+    return web.json_response(query_result(items))
 
 
 async def handle_episodes(app, request, series_id):
@@ -1527,9 +1572,9 @@ async def handle_episodes(app, request, series_id):
     elif not season_id and not query.get("startitemid"):
         season = 0
     else:
-        return web.json_response({"Items": [], "TotalRecordCount": 0})
+        return web.json_response(query_result([]))
     item = episode_dto(parsed[2], season, details, server_id)
-    return web.json_response({"Items": [item], "TotalRecordCount": 1})
+    return web.json_response(query_result([item]))
 
 
 async def handle_image(app, request, item_id):
@@ -1585,7 +1630,7 @@ async def handle_playback_info(app, request, item_id):
             profile = body.get("DeviceProfile") or {}
     fmt = playback_format(profile if isinstance(profile, dict) else {})
     schedule_prewarm(app, item_id, fmt)
-    return web.json_response(playback_payload(ids.normalize(item_id), "jellyinlinerequests", fmt))
+    return web.json_response(without_nulls(playback_payload(ids.normalize(item_id), "jellyinlinerequests", fmt)))
 
 
 def play_target(item_id):
@@ -1634,7 +1679,7 @@ async def submit_request_body(app, request, media_type, tmdb_id, season):
         return render.SERVER_FULL
     user = await app.current_user(request)
     if user is None:
-        return "Sign in again, then press play."
+        return "Sorry, the request failed. No matching user in Seerr."
     seerr_user = await app.seerr_user(user["Id"], create=True)
     if not seerr_user:
         return REQUEST_FAILED
@@ -1818,7 +1863,7 @@ def range_file(request, path, content_type="video/mp4"):
 
 
 async def empty_list(_app, _request):
-    return web.json_response({"Items": [], "TotalRecordCount": 0})
+    return web.json_response(query_result([]))
 
 
 async def dispatch(request):
@@ -1870,6 +1915,10 @@ async def dispatch(request):
     # /Shows/NextUp?SeriesId=<stub> must not be proxied. Jellyfin ignores
     # the unknown series id and returns the user's real Next Up row.
     if request.method == "GET" and lower_parts == ["shows", "nextup"] and ids.mentions_fake(query.get("seriesid") or ""):
+        return await empty_list(app, request)
+    # Android TV asks for upcoming episodes with parentId=<stub series>.
+    # A 404 here is not what that page expects.
+    if request.method == "GET" and lower_parts == ["shows", "upcoming"] and ids.mentions_fake(query.get("parentid") or ""):
         return await empty_list(app, request)
 
     if lower_parts[:1] == ["items"] and len(lower_parts) == 3 and lower_parts[2] == "playbackinfo" and ids.is_fake(parts[1]):
