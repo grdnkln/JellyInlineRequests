@@ -27,6 +27,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import time
 import uuid
 from datetime import datetime
@@ -43,6 +44,11 @@ from jellyinlinerequests.gate import requests_open
 LOG = logging.getLogger("jellyinlinerequests")
 
 SEARCH_KEYS = {"searchterm"}
+# Android TV fetches the status video with neither an Authorization header
+# nor an api_key. PlaybackInfo stores the signed-in user under this ticket
+# and returns it as the media-source ETag. The TV client copies that ETag
+# into the stream URL as tag.
+PLAY_TICKET_TTL = 600
 # Query keys that can carry a stub id. Traefik matches the same names,
 # including the capitalizations clients actually send.
 ID_QUERY_KEYS = {
@@ -140,6 +146,7 @@ class App:
         self.details = {}
         self.submitted = set()
         self.prewarm_tasks = set()
+        self.play_tickets = {}
 
     def lock_for(self, key):
         lock = self.locks.get(key)
@@ -190,6 +197,38 @@ class App:
         if status != 200 or not payload or not payload.get("Id"):
             return None
         return payload
+
+    def issue_play_ticket(self, user, item_id):
+        """Remember the PlaybackInfo user for a stream request that has no token."""
+        self.drop_expired_tickets()
+        ticket = secrets.token_hex(16)
+        self.play_tickets[ticket] = (user, ids.normalize(item_id), time.time() + PLAY_TICKET_TTL)
+        return ticket
+
+    def drop_expired_tickets(self):
+        now = time.time()
+        expired = [ticket for ticket, (_, _, expires) in self.play_tickets.items() if expires <= now]
+        for ticket in expired:
+            del self.play_tickets[ticket]
+
+    def ticket_user(self, ticket, item_id):
+        if not ticket:
+            return None
+        self.drop_expired_tickets()
+        found = self.play_tickets.get(ticket)
+        if not found:
+            return None
+        user, bound, _expires = found
+        if bound != ids.normalize(item_id):
+            return None
+        return user
+
+    async def play_user(self, request, item_id):
+        """User for a Play. Prefer the request token, then the PlaybackInfo ticket."""
+        user = await self.current_user(request)
+        if user is not None:
+            return user
+        return self.ticket_user(_query(request).get("tag") or "", item_id)
 
     async def seerr(self, method, path, user_id=None, json_body=None, timeout=15):
         headers = {"X-Api-Key": self.settings["seerr_key"], "Accept": "application/json"}
@@ -1618,7 +1657,8 @@ def playback_payload(item_id, session_id, fmt="mp4"):
 async def handle_playback_info(app, request, item_id):
     if not ids.parse(item_id):
         return web.Response(status=404)
-    if await app.current_user(request) is None:
+    user = await app.current_user(request)
+    if user is None:
         return web.Response(status=401)
     profile = {}
     if request.can_read_body:
@@ -1630,7 +1670,11 @@ async def handle_playback_info(app, request, item_id):
             profile = body.get("DeviceProfile") or {}
     fmt = playback_format(profile if isinstance(profile, dict) else {})
     schedule_prewarm(app, item_id, fmt)
-    return web.json_response(without_nulls(playback_payload(ids.normalize(item_id), "jellyinlinerequests", fmt)))
+    payload = playback_payload(ids.normalize(item_id), "jellyinlinerequests", fmt)
+    # The Android TV player builds the stream URL itself and sends no token.
+    # It does copy this ETag into that URL as tag.
+    payload["MediaSources"][0]["ETag"] = app.issue_play_ticket(user, item_id)
+    return web.json_response(without_nulls(payload))
 
 
 def play_target(item_id):
@@ -1647,7 +1691,7 @@ def play_target(item_id):
     return None
 
 
-async def submit_request(app, request, media_type, tmdb_id, season):
+async def submit_request(app, request, media_type, tmdb_id, season, item_id):
     """Submit if needed and return the status-video text.
 
     Any unexpected error becomes the same failure line the client already
@@ -1655,13 +1699,13 @@ async def submit_request(app, request, media_type, tmdb_id, season):
     the video response.
     """
     try:
-        return await submit_request_body(app, request, media_type, tmdb_id, season)
+        return await submit_request_body(app, request, media_type, tmdb_id, season, item_id)
     except Exception:
         LOG.exception("request failed")
         return REQUEST_FAILED
 
 
-async def submit_request_body(app, request, media_type, tmdb_id, season):
+async def submit_request_body(app, request, media_type, tmdb_id, season, item_id):
     """Decide whether Play should request, and send that request once.
 
     Status is checked before the user is resolved, so a title that is
@@ -1677,7 +1721,7 @@ async def submit_request_body(app, request, media_type, tmdb_id, season):
         return "Dry run. This request was not sent."
     if not requests_open(app.settings["gate"]):
         return render.SERVER_FULL
-    user = await app.current_user(request)
+    user = await app.play_user(request, item_id)
     if user is None:
         return "Sorry, the request failed. No matching user in Seerr."
     seerr_user = await app.seerr_user(user["Id"], create=True)
@@ -1810,7 +1854,7 @@ async def handle_stream(app, request, item_id):
         kind = ids.MOVIE if media_type == "movie" else ids.SERIES
         app.forget_details(kind, tmdb_id)
         details = await app.media_details(kind, tmdb_id) or {}
-        message = await submit_request(app, request, media_type, tmdb_id, season)
+        message = await submit_request(app, request, media_type, tmdb_id, season, item_id)
         LOG.info("play %s %s season %s: %s", media_type, tmdb_id, season or 0, message)
     except Exception:
         LOG.exception("status lookup failed")

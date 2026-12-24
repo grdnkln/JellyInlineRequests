@@ -765,6 +765,7 @@ def test_playback_info_does_not_request(gate_file, tmp_path):
             ):
                 assert source[key] is False
             assert source["TranscodingSubProtocol"] == "http"
+            assert source["ETag"]
             for stream in source["MediaStreams"]:
                 for key in (
                     "IsInterlaced", "IsForced", "IsHearingImpaired", "IsOriginal",
@@ -808,6 +809,39 @@ def test_playback_info_uses_vp9_when_the_client_cannot_play_h264(gate_file, tmp_
             assert video.headers["Content-Type"] == "video/webm"
             assert len(await video.read()) > 100
             assert client.session_fake.requests[-1][1] == {"mediaType": "movie", "mediaId": 999001}
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_android_tv_stream_uses_playback_ticket(gate_file, tmp_path):
+    async def body():
+        client = await open_client(gate_file, tmp_path)
+        try:
+            # Android TV authenticates PlaybackInfo, then fetches the stream
+            # with neither Authorization nor api_key. The player copies the
+            # PlaybackInfo ETag into the stream URL as tag.
+            dashed = f"{MOVIE[:8]}-{MOVIE[8:12]}-{MOVIE[12:16]}-{MOVIE[16:20]}-{MOVIE[20:]}"
+            playback = await client.post(f"/Items/{dashed}/PlaybackInfo", headers=AUTH, json={})
+            assert playback.status == 200
+            ticket = (await playback.json())["MediaSources"][0]["ETag"]
+            bare = await client.get(
+                f"/Videos/{dashed}/stream?container=mp4&static=true&mediaSourceId={MOVIE}",
+            )
+            assert bare.status == 200
+            assert client.session_fake.requests == []
+            android = await client.get(
+                f"/Videos/{dashed}/stream?container=mp4&static=true&mediaSourceId={MOVIE}&tag={ticket}",
+            )
+            assert android.status == 200
+            assert android.headers["Content-Type"] == "video/mp4"
+            assert len(await android.read()) > 100
+            assert client.session_fake.requests[-1][1] == {"mediaType": "movie", "mediaId": 999001}
+            other = await client.get(
+                f"/Videos/{EPISODE}/stream?static=true&tag={ticket}",
+            )
+            assert other.status == 200
+            assert len(client.session_fake.requests) == 1
         finally:
             await client.close()
     run(body())
