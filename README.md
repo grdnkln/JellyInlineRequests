@@ -4,6 +4,8 @@ Puts titles that are not in the Jellyfin library into search results, and turns 
 
 The service sits behind Traefik. Search requests, and any request whose path or item id contains a stub id, go here. Everything else goes straight to Jellyfin.
 
+When `MEILI_SEARCH=1`, a search asks Meilisearch and Seerr at the same time. Meilisearch returns library ids for movies, shows, episodes, people, and the other search rows. The shim then asks Jellyfin for those ids only, so the search term is not sent to Jellyfin. Each row is capped, and missing movies and shows from Seerr are inserted after the first library hits of that same kind.
+
 A stub id starts with `a11e5ee7`. The rest of the id is the kind, the season, and the TMDB id, so the shim does not keep a database.
 
 The details page carries Seerr metadata: tagline, parental rating, community rating, Rotten Tomatoes critic score, release date, tags, and links to IMDb, TMDB, TVDB, and the title homepage when those are available.
@@ -31,6 +33,14 @@ Opening a stub does not create a request. The request is sent when the client fe
 | `REQUEST_DRY_RUN` | `1` shows the status video and sends nothing |
 | `SEERR_IMPORT_USERS` | `0` skips creating a Seerr account when the Jellyfin user id is unknown |
 | `CACHE_DIR` | Where generated videos are stored |
+| `MEILI_SEARCH` | `1` searches Meilisearch directly and joins those library hits with Seerr results. Off by default, which keeps the Jellyfin search proxy |
+| `MEILI_URL` | Meilisearch base URL. Used when `MEILI_SEARCH=1` |
+| `MEILI_API_KEY` | Meilisearch key. `MEILI_MASTER_KEY` is accepted when this is unset |
+| `MEILI_INDEX` | Index name. Defaults to `jellyfin` |
+| `MEILI_SEARCH_LIMIT` | Largest result count requested from Meilisearch. Defaults to 800 |
+| `MEILI_TYPE_LIMIT` | Largest number of hits returned for each search row or item type. Defaults to 20 |
+| `MEILI_MATCHING_STRATEGY` | Meilisearch matching strategy. Defaults to `frequency` |
+| `MEILI_MIN_SCORE` | Minimum ranking score, 0-100. Defaults to 50 |
 
 ## Tests
 

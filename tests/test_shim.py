@@ -1,5 +1,6 @@
 import asyncio
 import json
+from urllib.parse import unquote
 
 import pytest
 from aiohttp.test_utils import TestClient, TestServer
@@ -46,6 +47,26 @@ class FakeSession:
         self.import_calls = 0
         self.search_status = 200
         self.library = {"Items": [{"Id": "abc", "Name": "Local", "ProviderIds": {}, "ServerId": "srv"}], "TotalRecordCount": 1}
+        self.meili_status = 200
+        self.meili_hits = [
+            {"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "itemType": "Movie", "_rankingScore": 0.9},
+            {"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "itemType": "Episode", "_rankingScore": 0.8},
+            {"id": "cccccccccccccccccccccccccccccccc", "itemType": "Person", "_rankingScore": 0.7},
+        ]
+        self.by_id = {
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa": {
+                "Id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "Name": "Local Episode", "Type": "Episode",
+                "ProviderIds": {}, "ServerId": "srv",
+            },
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb": {
+                "Id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "Name": "Local", "Type": "Movie",
+                "ProviderIds": {}, "ServerId": "srv",
+            },
+            "cccccccccccccccccccccccccccccccc": {
+                "Id": "cccccccccccccccccccccccccccccccc", "Name": "Local Person", "Type": "Person",
+                "ProviderIds": {}, "ServerId": "srv", "ImageTags": {"Primary": "tag"},
+            },
+        }
 
     def request(self, method, url, headers=None, data=None, json=None, timeout=None, allow_redirects=False):
         url = str(url)
@@ -63,9 +84,25 @@ class FakeSession:
             if "good" in auth:
                 return FakeResponse(200, {"Id": "user-1", "Name": "Ada"})
             return FakeResponse(401, {"error": "no"})
+        if "/indexes/" in url and url.rstrip("/").endswith("/search"):
+            if self.meili_status != 200:
+                return FakeResponse(self.meili_status, {"message": "down"})
+            hits = list(self.meili_hits)
+            filt = (body or {}).get("filter") or ""
+            if 'itemType = "' in filt:
+                wanted = filt.split('itemType = "', 1)[1].split('"', 1)[0]
+                hits = [hit for hit in hits if hit.get("itemType") == wanted]
+            limit = int((body or {}).get("limit") or len(hits))
+            return FakeResponse(200, {"hits": hits[:limit], "estimatedTotalHits": len(hits)})
         if "/Items?" in url or url.endswith("/Items") or "/Items?" in url or "searchTerm=" in url or "SearchTerm=" in url:
-            if "ids=" in url:
-                return FakeResponse(200, {"Items": [], "TotalRecordCount": 0})
+            if "ids=" in url.lower():
+                if not self.by_id:
+                    return FakeResponse(200, {"Items": [], "TotalRecordCount": 0})
+                raw = unquote(url.split("ids=", 1)[-1].split("&", 1)[0])
+                wanted = [part for part in raw.split(",") if part]
+                # Return library rows out of Meilisearch order so the shim has to restore it.
+                items = [self.by_id[item_id] for item_id in reversed(wanted) if item_id in self.by_id]
+                return FakeResponse(200, {"Items": items, "TotalRecordCount": len(items)})
             return FakeResponse(200, self.library)
         if url.endswith("/System/Info/Public"):
             return FakeResponse(200, {"Id": "srv"})
@@ -258,6 +295,21 @@ async def open_client(gate_file, tmp_path):
     return client
 
 
+async def open_meili_client(gate_file, tmp_path):
+    client = await open_client(gate_file, tmp_path)
+    client.settings.update({
+        "meili_search": True,
+        "meili": "http://meili",
+        "meili_key": "meili-key",
+        "meili_index": "jellyfin",
+        "meili_limit": 800,
+        "meili_type_limit": 20,
+        "meili_strategy": "frequency",
+        "meili_min_score": 50,
+    })
+    return client
+
+
 AUTH = {"Authorization": 'MediaBrowser Token="good"'}
 
 
@@ -381,6 +433,240 @@ def test_search_percent_encodes_spaces(gate_file, tmp_path):
             assert search_urls
             assert all("query=missing%20movie" in url for url in search_urls)
             assert all("+" not in url.split("?", 1)[-1] for url in search_urls)
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_meili_search_joins_library_ids_and_seerr_stubs(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            resp = await client.get(
+                "/Items?searchTerm=missing&IncludeItemTypes=Movie&IncludeItemTypes=Series&Recursive=true&Limit=24",
+                headers=AUTH,
+            )
+            assert resp.status == 200
+            payload = await resp.json()
+            names = [item["Name"] for item in payload["Items"]]
+            assert names[0] == "Local"
+            assert "Missing Movie" in names
+            assert "Missing Show" in names
+            jelly = [url for method, url, *_ in client.session_fake.calls if "jellyfin" in url]
+            assert jelly
+            assert all("searchTerm=" not in url and "SearchTerm=" not in url for url in jelly)
+            assert any("ids=" in url for url in jelly)
+            meili_calls = [call for call in client.session_fake.calls if call[1].endswith("/indexes/jellyfin/search")]
+            assert meili_calls
+            assert meili_calls[0][3]["q"] == "missing"
+            assert all(call[3]["limit"] == 20 for call in meili_calls)
+            assert any('itemType = "Movie"' in call[3]["filter"] for call in meili_calls)
+            assert any('itemType = "Series"' in call[3]["filter"] for call in meili_calls)
+            assert any("/api/v1/search?" in url for method, url, *_ in client.session_fake.calls)
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_meili_person_and_episode_searches_stay_in_the_library(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            persons = await client.get("/Persons?searchTerm=missing&Limit=12&userId=user-1", headers=AUTH)
+            person_payload = await persons.json()
+            assert [item["Name"] for item in person_payload["Items"]] == ["Local Person"]
+            episodes = await client.get(
+                "/Users/user-1/Items?searchTerm=missing&IncludeItemTypes=Episode&Recursive=true",
+                headers=AUTH,
+            )
+            episode_payload = await episodes.json()
+            assert [item["Name"] for item in episode_payload["Items"]] == ["Local Episode"]
+            assert "Missing Movie" not in [item["Name"] for item in episode_payload["Items"]]
+            filters = [
+                call[3]["filter"]
+                for call in client.session_fake.calls
+                if call[1].endswith("/indexes/jellyfin/search")
+            ]
+            assert 'itemType = "Person"' in filters
+            assert 'itemType = "Episode"' in filters
+            assert not any("/api/v1/search?" in url for method, url, *_ in client.session_fake.calls)
+            jelly = [url for method, url, *_ in client.session_fake.calls if "jellyfin" in url and "/Items" in url]
+            assert jelly
+            assert all("searchTerm=" not in url for url in jelly)
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_meili_mixed_search_caps_each_item_type(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            hits = []
+            for n in range(40):
+                movie_id = f"{n:032x}"
+                episode_id = f"{n + 100:032x}"
+                hits.append({"id": movie_id, "itemType": "Movie", "_rankingScore": 0.9})
+                hits.append({"id": episode_id, "itemType": "Episode", "_rankingScore": 0.8})
+                client.session_fake.by_id[movie_id] = {
+                    "Id": movie_id, "Name": f"Movie {n}", "Type": "Movie",
+                    "ProviderIds": {}, "ServerId": "srv",
+                }
+                client.session_fake.by_id[episode_id] = {
+                    "Id": episode_id, "Name": f"Episode {n}", "Type": "Episode",
+                    "ProviderIds": {}, "ServerId": "srv",
+                }
+            client.session_fake.meili_hits = hits
+            resp = await client.get(
+                "/Items?searchTerm=family&IncludeItemTypes=Movie&IncludeItemTypes=Episode&Limit=800",
+                headers=AUTH,
+            )
+            payload = await resp.json()
+            library = [item for item in payload["Items"] if not item["Id"].startswith("a11e5ee7")]
+            types = [item["Type"] for item in library]
+            assert types.count("Movie") == 20
+            assert types.count("Episode") == 20
+            hydrated = [
+                url for method, url, *_ in client.session_fake.calls
+                if "jellyfin" in url and "ids=" in url
+            ]
+            assert hydrated
+            assert all(url.lower().count("%2c") + url.lower().count(",") < 60 for url in hydrated)
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_meili_people_search_asks_for_twenty(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            resp = await client.get(
+                "/Persons?searchTerm=Man&Limit=100&userId=user-1",
+                headers=AUTH,
+            )
+            assert resp.status == 200
+            meili_calls = [
+                call for call in client.session_fake.calls
+                if call[1].endswith("/indexes/jellyfin/search")
+            ]
+            assert meili_calls
+            assert meili_calls[0][3]["limit"] == 20
+            assert 'itemType = "Person"' in meili_calls[0][3]["filter"]
+            assert not any(url.endswith("/Users/Me") for method, url, *_ in client.session_fake.calls)
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_seerr_show_stubs_follow_library_shows_when_movies_fill_the_first_hits(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            hits = []
+            for n in range(10):
+                movie_id = f"{n + 1:032x}"
+                hits.append({"id": movie_id, "itemType": "Movie", "_rankingScore": 1 - n / 100})
+                client.session_fake.by_id[movie_id] = {
+                    "Id": movie_id, "Name": f"Library Movie {n}", "Type": "Movie",
+                    "ProviderIds": {}, "ServerId": "srv",
+                }
+            series_id = f"{99:032x}"
+            hits.append({"id": series_id, "itemType": "Series", "_rankingScore": 0.5})
+            client.session_fake.by_id[series_id] = {
+                "Id": series_id, "Name": "Library Show", "Type": "Series",
+                "ProviderIds": {}, "ServerId": "srv",
+            }
+            client.session_fake.meili_hits = hits
+            resp = await client.get(
+                "/Items?searchTerm=missing&IncludeItemTypes=Movie&IncludeItemTypes=Series&Recursive=true&Limit=20",
+                headers=AUTH,
+            )
+            items = (await resp.json())["Items"]
+            shows = [item["Name"] for item in items if item["Type"] == "Series"]
+            movies = [item["Name"] for item in items if item["Type"] == "Movie"]
+            assert shows[0] == "Library Show"
+            assert "Missing Show" in shows[1:]
+            assert movies[:10] == [f"Library Movie {n}" for n in range(10)]
+            assert "Missing Movie" in movies[10:]
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_seerr_stubs_are_inserted_after_ten_library_hits(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            hits = []
+            for n in range(12):
+                movie_id = f"{n + 1:032x}"
+                hits.append({"id": movie_id, "itemType": "Movie", "_rankingScore": 1 - n / 100})
+                client.session_fake.by_id[movie_id] = {
+                    "Id": movie_id, "Name": f"Library {n}", "Type": "Movie",
+                    "ProviderIds": {}, "ServerId": "srv",
+                }
+            client.session_fake.meili_hits = hits
+            resp = await client.get(
+                "/Items?searchTerm=missing&IncludeItemTypes=Movie&Recursive=true&Limit=20",
+                headers=AUTH,
+            )
+            names = [item["Name"] for item in (await resp.json())["Items"]]
+            assert names[:10] == [f"Library {n}" for n in range(10)]
+            assert "Missing Movie" in names[10:12]
+            assert names[-2:] == ["Library 10", "Library 11"]
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_meili_search_keeps_hit_order(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            client.session_fake.meili_hits = [
+                {"id": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", "itemType": "Movie", "_rankingScore": 0.9},
+                {"id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "itemType": "Episode", "_rankingScore": 0.8},
+            ]
+            resp = await client.get(
+                "/Items?searchTerm=local&IncludeItemTypes=Movie&IncludeItemTypes=Episode&Limit=5",
+                headers=AUTH,
+            )
+            payload = await resp.json()
+            assert [item["Name"] for item in payload["Items"][:2]] == ["Local", "Local Episode"]
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_meili_failure_falls_back_to_jellyfin_search(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            client.session_fake.meili_status = 500
+            resp = await client.get(
+                "/Items?searchTerm=missing&IncludeItemTypes=Movie&Recursive=true",
+                headers=AUTH,
+            )
+            payload = await resp.json()
+            names = [item["Name"] for item in payload["Items"]]
+            assert names[0] == "Local"
+            assert "Missing Movie" in names
+            assert any("searchTerm=missing" in url for method, url, *_ in client.session_fake.calls)
+        finally:
+            await client.close()
+    run(body())
+
+
+def test_search_hints_use_meili_ids(gate_file, tmp_path):
+    async def body():
+        client = await open_meili_client(gate_file, tmp_path)
+        try:
+            resp = await client.get("/Search/Hints?searchTerm=missing&userId=user-1&Limit=5", headers=AUTH)
+            payload = await resp.json()
+            assert payload["SearchHints"][0]["Name"] == "Local"
+            assert payload["SearchHints"][2]["PrimaryImageTag"] == "tag"
+            assert "Items" not in payload
         finally:
             await client.close()
     run(body())

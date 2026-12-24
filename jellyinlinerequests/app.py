@@ -14,7 +14,7 @@ import aiohttp
 from aiohttp import web
 from yarl import URL
 
-from jellyinlinerequests import ids, render
+from jellyinlinerequests import ids, meili, render
 from jellyinlinerequests.gate import requests_open
 
 LOG = logging.getLogger("jellyinlinerequests")
@@ -29,6 +29,10 @@ IMAGE_TAG = "inline3"
 STUB_LIMIT = 5
 SEERR_TIMEOUT = 1.5
 CACHE_SECONDS = 20
+# Library hits before Seerr request cards. The rest of the library follows.
+STUB_INSERT_AT = 10
+HYDRATE_CHUNK = 100
+HYDRATE_DROP = {"searchterm", "sortby", "sortorder", "limit", "startindex"}
 
 HOP = {
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
@@ -211,6 +215,98 @@ class App:
             results = payload.get("results") or []
         self.cache[term] = (now, results)
         return results
+
+    def meili_ready(self):
+        return bool(
+            self.settings.get("meili_search")
+            and self.settings.get("meili")
+            and self.settings.get("meili_key")
+        )
+
+    def meili_cap(self, query):
+        client_limit = meili.search_limit(query, self.settings.get("meili_limit") or 800)
+        type_limit = int(self.settings.get("meili_type_limit") or 20)
+        return min(client_limit, max(1, type_limit))
+
+    async def meili_query(self, body):
+        url = (
+            self.settings["meili"]
+            + "/indexes/"
+            + quote(self.settings.get("meili_index") or "jellyfin", safe="")
+            + "/search"
+        )
+        headers = {
+            "Authorization": "Bearer " + self.settings["meili_key"],
+            "Content-Type": "application/json",
+        }
+        try:
+            async with self.session.request(
+                "POST",
+                url,
+                headers=headers,
+                json=body,
+                timeout=aiohttp.ClientTimeout(total=5),
+            ) as resp:
+                raw = await resp.read()
+                if resp.status != 200:
+                    LOG.warning("meilisearch search failed: %s", resp.status)
+                    return None
+                return json.loads(raw)
+        except (aiohttp.ClientError, asyncio.TimeoutError, json.JSONDecodeError) as exc:
+            LOG.warning("meilisearch search failed: %s", exc)
+            return None
+
+    def meili_body(self, term, query, limit, filt):
+        body = {
+            "q": term,
+            "limit": limit,
+            "offset": meili.search_offset(query),
+            "matchingStrategy": self.settings.get("meili_strategy") or "frequency",
+            "showRankingScore": True,
+            "attributesToRetrieve": ["id", "itemType"],
+        }
+        if filt:
+            body["filter"] = filt
+        threshold = int(self.settings.get("meili_min_score") or 0)
+        if threshold > 0:
+            body["rankingScoreThreshold"] = threshold / 100
+        return body
+
+    async def meili_search(self, term, query, path):
+        limit = self.meili_cap(query)
+        types = meili.requested_types(path, query)
+        scope = meili.scope_filter(query, types)
+        if len(types) > 1:
+            # One small query per type. A single mixed query of a few hundred
+            # hits still misses the 20th movie or show when episodes rank first.
+            bodies = []
+            for item_type in types:
+                type_filter = f'itemType = "{item_type}"'
+                filt = type_filter if not scope else f"{type_filter} AND {scope}"
+                bodies.append(self.meili_body(term, query, limit, filt))
+            payloads = await asyncio.gather(*[self.meili_query(body) for body in bodies])
+            if any(payload is None for payload in payloads):
+                return None
+            hits = []
+            total = 0
+            for payload in payloads:
+                hits.extend(payload.get("hits") or [])
+                total += int(payload.get("estimatedTotalHits") or 0)
+            hits.sort(key=lambda hit: -(hit.get("_rankingScore") or 0))
+        else:
+            payload = await self.meili_query(
+                self.meili_body(term, query, limit, meili.build_filter(path, query))
+            )
+            if payload is None:
+                return None
+            hits = (payload.get("hits") or [])[:limit]
+            total = int(payload.get("estimatedTotalHits") or len(hits))
+        ids_found = []
+        for hit in hits:
+            item_id = ids.normalize(hit.get("id"))
+            if item_id and item_id not in ids_found:
+                ids_found.append(item_id)
+        return {"ids": ids_found, "total": total}
 
     async def blocked(self, tmdb_id):
         status, _ = await self.seerr("GET", f"/api/v1/blocklist/{int(tmdb_id)}", timeout=SEERR_TIMEOUT)
@@ -951,8 +1047,7 @@ async def pick_stubs(app, rows, types):
     Seerr often ranks several shows ahead of the matching movie. A single
     shared cap hid titles such as a movie that appears after those shows.
     """
-    chosen = []
-    counts = {ids.MOVIE: 0, ids.SERIES: 0}
+    pending = []
     for row in rows:
         kind = result_kind(row)
         if kind is None:
@@ -966,9 +1061,14 @@ async def pick_stubs(app, rows, types):
         info = row.get("mediaInfo") or {}
         if info.get("status") in AVAILABLE:
             continue
-        if counts[kind] >= STUB_LIMIT:
-            continue
-        if await app.blocked(row["id"]):
+        pending.append((kind, row))
+    if not pending:
+        return []
+    blocked = await asyncio.gather(*[app.blocked(row["id"]) for _, row in pending])
+    chosen = []
+    counts = {ids.MOVIE: 0, ids.SERIES: 0}
+    for (kind, row), is_blocked in zip(pending, blocked):
+        if is_blocked or counts[kind] >= STUB_LIMIT:
             continue
         chosen.append((kind, row))
         counts[kind] += 1
@@ -977,7 +1077,108 @@ async def pick_stubs(app, rows, types):
     return chosen
 
 
-async def handle_search(app, request):
+def request_user_id(request):
+    parts = path_parts(request.path)
+    if len(parts) == 3 and parts[0].lower() == "users" and parts[2].lower() == "items":
+        return parts[1]
+    query = _query(request)
+    return query.get("userid") or ""
+
+
+async def hydrate_ids(app, request, item_ids, user_id):
+    """Ask Jellyfin for these ids. The search term stays out of that request.
+
+    Jellyfin rejects a single ids query once the URL gets too long, so
+    large result sets are fetched in chunks and put back in Meilisearch order.
+    """
+    if not item_ids:
+        return []
+    kept = []
+    for key, value in request.query.items():
+        if key.lower() in HYDRATE_DROP or key.lower() == "ids":
+            continue
+        kept.append((key, value))
+    if meili.hints_path(request.path) and not any(key.lower() == "fields" for key, _ in kept):
+        kept.append(("fields", "PrimaryImageAspectRatio"))
+    path = f"/Users/{user_id}/Items" if user_id else "/Items"
+    chunks = [item_ids[i:i + HYDRATE_CHUNK] for i in range(0, len(item_ids), HYDRATE_CHUNK)]
+
+    async def one(chunk):
+        pairs = list(kept)
+        pairs.append(("ids", ",".join(chunk)))
+        status, payload = await app.jellyfin_json(request, path + "?" + urlencode(pairs))
+        if status != 200 or not isinstance(payload, dict):
+            return None
+        return payload.get("Items") or []
+
+    pages = await asyncio.gather(*[one(chunk) for chunk in chunks])
+    if any(page is None for page in pages):
+        return None
+    found = {}
+    for page in pages:
+        for item in page:
+            found[ids.normalize(item.get("Id"))] = item
+    return [found[item_id] for item_id in item_ids if item_id in found]
+
+
+async def merge_stubs(app, request, query, payload):
+    if not eligible_search(query, request.path):
+        return payload
+    user = await app.current_user(request)
+    if user is None:
+        return payload
+    term = query["searchterm"].strip()
+    rows = await app.cached_search(term)
+    return await add_stubs(app, request, query, payload, rows)
+
+
+def insert_kind_stubs(items, kind, stubs):
+    if not stubs:
+        return items
+    out = []
+    seen = 0
+    inserted = False
+    for item in items:
+        if item.get("Type") == kind:
+            if not inserted and seen >= STUB_INSERT_AT:
+                out.extend(stubs)
+                inserted = True
+            seen += 1
+        out.append(item)
+    if not inserted:
+        out.extend(stubs)
+    return out
+
+
+async def add_stubs(app, request, query, payload, rows):
+    stubs = await pick_stubs(app, rows, wanted_types(query))
+    items = list(payload.get("Items") or [])
+    existing = {(item.get("ProviderIds") or {}).get("Tmdb") for item in items}
+    server_id = items[0].get("ServerId") if items else app.server_id()
+    if not server_id:
+        server_id = (await server_id_lookup(app, request)) or ""
+    added = []
+    for kind, row in stubs:
+        if str(row["id"]) in existing:
+            continue
+        if kind == ids.MOVIE:
+            added.append(movie_dto(row["id"], row, server_id))
+        else:
+            added.append(series_dto(row["id"], row, server_id))
+    # The web client splits one result list into Movies and Shows.
+    # Insert each kind after that kind's own first library hits.
+    movie_stubs = [item for item in added if item.get("Type") == "Movie"]
+    series_stubs = [item for item in added if item.get("Type") == "Series"]
+    items = insert_kind_stubs(items, "Movie", movie_stubs)
+    items = insert_kind_stubs(items, "Series", series_stubs)
+    payload["Items"] = items
+    added = len(added)
+    if "TotalRecordCount" in payload:
+        payload["TotalRecordCount"] = int(payload.get("TotalRecordCount") or 0) + added
+    return payload
+
+
+async def proxy_search(app, request):
     status, headers, body = await app.jellyfin(request)
     query = _query(request)
     if status != 200 or not eligible_search(query, request.path):
@@ -989,27 +1190,65 @@ async def handle_search(app, request):
         payload = json.loads(body)
     except Exception:
         return proxy_response(status, headers, body)
-    term = query["searchterm"].strip()
-    rows = await app.cached_search(term)
-    stubs = await pick_stubs(app, rows, wanted_types(query))
-    items = list(payload.get("Items") or [])
-    existing = {(item.get("ProviderIds") or {}).get("Tmdb") for item in items}
-    server_id = payload.get("Items") and items[0].get("ServerId") or app.server_id()
-    if not server_id:
-        server_id = (await server_id_lookup(app, request)) or ""
-    added = 0
-    for kind, row in stubs:
-        if str(row["id"]) in existing:
-            continue
-        if kind == ids.MOVIE:
-            items.append(movie_dto(row["id"], row, server_id))
-        else:
-            items.append(series_dto(row["id"], row, server_id))
-        added += 1
-    payload["Items"] = items
-    if "TotalRecordCount" in payload:
-        payload["TotalRecordCount"] = int(payload.get("TotalRecordCount") or 0) + added
+    payload = await merge_stubs(app, request, query, payload)
     return web.json_response(payload)
+
+
+async def meili_search_response(app, request):
+    query = _query(request)
+    term = (query.get("searchterm") or "").strip()
+    if not term:
+        return None
+    eligible = eligible_search(query, request.path)
+    user_id = request_user_id(request)
+    # The browser already sends the user id. Hydration still uses the
+    # request token, so Jellyfin remains the permission check.
+    user_task = None
+    if user_id and _token(request):
+        user = {"Id": user_id}
+    else:
+        user_task = asyncio.create_task(app.current_user(request))
+        user = None
+    seerr_task = asyncio.create_task(app.cached_search(term)) if eligible else None
+    found = await app.meili_search(term, query, request.path)
+    if found is None:
+        if user_task:
+            user_task.cancel()
+        if seerr_task:
+            seerr_task.cancel()
+        return None
+    if user_task:
+        user = await user_task
+        if not user_id:
+            user_id = (user or {}).get("Id") or ""
+    items = await hydrate_ids(app, request, found["ids"], user_id)
+    if items is None:
+        if seerr_task:
+            seerr_task.cancel()
+        return None
+    if meili.hints_path(request.path):
+        hints = [meili.as_hint(item) for item in items]
+        return web.json_response({"SearchHints": hints, "TotalRecordCount": found["total"]})
+    payload = {
+        "Items": items,
+        "TotalRecordCount": found["total"],
+        "StartIndex": meili.search_offset(query),
+    }
+    if eligible and user is not None and seerr_task is not None:
+        rows = await seerr_task
+        payload = await add_stubs(app, request, query, payload, rows)
+    elif seerr_task is not None:
+        seerr_task.cancel()
+    return web.json_response(payload)
+
+
+async def handle_search(app, request):
+    if app.meili_ready() and meili.handles(request.path):
+        response = await meili_search_response(app, request)
+        if response is not None:
+            return response
+        LOG.warning("meilisearch search fell back to jellyfin")
+    return await proxy_search(app, request)
 
 
 async def server_id_lookup(app, request):
@@ -1549,7 +1788,22 @@ def load_settings():
         "import_users": os.environ.get("SEERR_IMPORT_USERS", "1") != "0",
         "cache": os.environ.get("CACHE_DIR", "/tmp/jellyinlinerequests"),
         "server_id": os.environ.get("JELLYFIN_SERVER_ID", ""),
+        "meili_search": os.environ.get("MEILI_SEARCH", "") == "1",
+        "meili": os.environ.get("MEILI_URL", "http://meilisearch2:7700").rstrip("/"),
+        "meili_key": os.environ.get("MEILI_API_KEY") or os.environ.get("MEILI_MASTER_KEY") or "",
+        "meili_index": os.environ.get("MEILI_INDEX", "jellyfin"),
+        "meili_limit": _env_int("MEILI_SEARCH_LIMIT", 800),
+        "meili_type_limit": _env_int("MEILI_TYPE_LIMIT", 20),
+        "meili_strategy": os.environ.get("MEILI_MATCHING_STRATEGY", "frequency"),
+        "meili_min_score": _env_int("MEILI_MIN_SCORE", 50),
     }
+
+
+def _env_int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
 
 
 async def _run():
@@ -1562,7 +1816,12 @@ async def _run():
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", int(os.environ.get("PORT", "8080")))
         await site.start()
-        LOG.info("listening, jellyfin=%s dry_run=%s", settings["jellyfin"], settings["dry_run"])
+        LOG.info(
+            "listening, jellyfin=%s dry_run=%s meili_search=%s",
+            settings["jellyfin"],
+            settings["dry_run"],
+            settings["meili_search"],
+        )
         while True:
             await asyncio.sleep(3600)
 
