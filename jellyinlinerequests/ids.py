@@ -1,12 +1,18 @@
-"""Fake Jellyfin ids.
+"""Stub Jellyfin ids.
 
-Each id is 32 hex characters:
+A stub id is the only record this service keeps for a missing title. It is
+32 hex characters, the same shape Jellyfin uses for item ids:
 
     a11e5ee7 KK SS TTTTTTTT 000000000000
 
-KK is the kind, SS is the season (00 when the item is not a season,
-or when an episode stands for a request of the whole series),
-and TTTTTTTT is the TMDB id. The id is the only state the shim keeps.
+KK is the kind: movie 01, series 02, season 03, episode 04.
+SS is the season. It is 00 for a movie or series, and also for the one
+episode that means "request the whole series".
+TTTTTTTT is the TMDB id.
+
+Clients, Traefik, and this service all recognize a stub by the a11e5ee7
+prefix. parse() is stricter than is_fake(): a well-formed prefix is not
+enough if the kind or season cannot describe a real stub.
 """
 
 PREFIX = "a11e5ee7"
@@ -48,7 +54,8 @@ def parse(item_id):
     tmdb_id = int(value[12:20], 16)
     if kind not in _KINDS:
         return None
-    # Episode season 0 is the playable item for requesting the whole series.
+    # Season 0 is not a real season. Episode season 0 is the playable item
+    # used when series Play requests the whole show.
     if kind == SEASON and season == 0:
         return None
     if kind in (MOVIE, SERIES) and season != 0:
@@ -57,4 +64,8 @@ def parse(item_id):
 
 
 def mentions_fake(text):
+    """True when a path or query value contains the stub prefix.
+
+    Traefik uses the same prefix to decide that a request belongs here.
+    """
     return PREFIX in normalize(text)

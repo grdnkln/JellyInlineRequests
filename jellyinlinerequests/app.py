@@ -1,4 +1,26 @@
-"""Proxy Jellyfin search and serve request stubs for missing titles."""
+"""Jellyfin search shim that turns a missing title into a Seerr request.
+
+Traefik sends this process searches and any request that mentions a stub
+id. dispatch() is the only router:
+
+- A GET with searchTerm, and no stub id, goes to handle_search().
+- A request that mentions a stub id is answered here: item JSON, images,
+  seasons, the single playable episode, PlaybackInfo, and the status video.
+- Anything else is proxied to Jellyfin unchanged.
+
+handle_search() uses Meilisearch when MEILI_SEARCH=1 and a key is set.
+Otherwise, and whenever that direct search fails, it proxies the search
+to Jellyfin. Both paths then add Seerr stubs through add_stubs().
+
+Play does not happen on the details page. handle_stream() is the request
+point: it submits to Seerr when needed, then returns a status video.
+
+Process memory holds Seerr search results, details, poster bytes, and the
+set of requests already submitted. Stub ids carry the TMDB id, so a
+restart can rebuild an item without a database. The submitted set does
+not survive a restart; Seerr's own status is what stops a second request
+after that.
+"""
 
 import asyncio
 import json
@@ -20,18 +42,30 @@ from jellyinlinerequests.gate import requests_open
 LOG = logging.getLogger("jellyinlinerequests")
 
 SEARCH_KEYS = {"searchterm"}
+# Query keys that can carry a stub id. Traefik matches the same names,
+# including the capitalizations clients actually send.
 ID_QUERY_KEYS = {
     "ids", "seasonid", "parentid", "seriesid", "id", "itemid", "mediasourceid",
 }
-AVAILABLE = {4, 5}  # partially available, available
-PENDING = {2, 3}    # pending, processing
+# Seerr media status values. 4 and 5 mean the title is already in the
+# library, or partly there, so it is not offered as a stub.
+AVAILABLE = {4, 5}
+PENDING = {2, 3}
+# Bump when stub poster URLs must miss the client image cache.
 IMAGE_TAG = "inline3"
+# Seerr page 1 is the only search page read. These caps apply after the
+# adult, availability, and blocklist filters.
 STUB_LIMIT = 5
+# A slow Seerr search must not hold the Jellyfin results. On timeout the
+# search returns library hits and no stubs.
 SEERR_TIMEOUT = 1.5
 CACHE_SECONDS = 20
-# Library hits before Seerr request cards. The rest of the library follows.
+# Library hits of the same kind shown before that kind's Seerr cards.
 STUB_INSERT_AT = 10
+# Jellyfin returns 414 when one ids query URL gets too long.
 HYDRATE_CHUNK = 100
+# Hydration asks Jellyfin for known ids. Search, sort, and paging would
+# make Jellyfin search again or drop ids.
 HYDRATE_DROP = {"searchterm", "sortby", "sortorder", "limit", "startindex"}
 
 HOP = {
@@ -42,10 +76,11 @@ HOP = {
 
 
 def _query(request):
-    """Last value wins, except repeated item-type filters are joined.
+    """Lower-case the query string. Repeated item-type filters are joined.
 
-    The web client sends IncludeItemTypes once per type. Keeping only the
-    last value would hide Movie and Series and drop every request stub.
+    aiohttp keeps only the last value of a repeated key. The web client
+    sends IncludeItemTypes once per type, so keeping one value would hide
+    Movie and Series and drop every request stub.
     """
     query = {}
     types = []
@@ -87,6 +122,14 @@ def _auth_header(request):
 
 
 class App:
+    """Process-wide clients and short-lived caches.
+
+    cache holds Seerr search pages and ratings. details holds Seerr movie
+    and show payloads. art holds TMDB image bytes. submitted remembers
+    requests this process already sent. locks serialize import and submit
+    for one user or one title.
+    """
+
     def __init__(self, session, settings):
         self.session = session
         self.settings = settings
@@ -105,6 +148,12 @@ class App:
         return lock
 
     async def jellyfin(self, request, method=None, path=None, data=None):
+        """Call Jellyfin as the current client.
+
+        Accept-Encoding is forced to identity. Forwarding Jellyfin's
+        Content-Encoding after the body has already been decompressed
+        made clients fail to read the proxied response.
+        """
         url = self.settings["jellyfin"] + (path or request.path_qs)
         headers = {"Accept-Encoding": "identity"}
         auth = _auth_header(request)
@@ -145,8 +194,8 @@ class App:
         headers = {"X-Api-Key": self.settings["seerr_key"], "Accept": "application/json"}
         if user_id is not None:
             headers["X-API-User"] = str(user_id)
-        # Keep percent-encoding intact. aiohttp otherwise decodes %27 to ',
-        # and Seerr rejects a query value that still contains an apostrophe.
+        # aiohttp decodes %27 back to an apostrophe unless the URL is marked
+        # encoded. Seerr then rejects the query.
         url = URL(self.settings["seerr"] + path, encoded=True)
         try:
             async with self.session.request(
@@ -175,9 +224,10 @@ class App:
             return payload
         if status != 404 or not create:
             return None
-        # Seerr imports from the Jellyfin server it is connected to. An id
-        # from another server, such as jellyfin2, is not found there, and
-        # Seerr still saves a blank user. Leave that account uncreated.
+        # Import asks Seerr to copy the user from the Jellyfin server Seerr
+        # is connected to. A user id from a different Jellyfin is not found
+        # there, and Seerr still saves a blank account. SEERR_IMPORT_USERS=0
+        # leaves that account uncreated.
         if not self.settings.get("import_users", True):
             LOG.info("seerr has no account for jellyfin user %s", jid)
             return None
@@ -200,13 +250,19 @@ class App:
             return None
 
     async def cached_search(self, term):
+        """Seerr page 1 for this term, cached briefly.
+
+        One client search issues many requests with the same term. Page 2
+        and later are not read, so a missing title that Seerr ranks below
+        the first 20 mixed results is not offered.
+        """
         now = time.monotonic()
         hit = self.cache.get(term)
         if hit and now - hit[0] < CACHE_SECONDS:
             return hit[1]
         status, payload = await self.seerr(
             "GET",
-            # Seerr rejects '+' for spaces. Percent-encode the query instead.
+            # urlencode would turn spaces into '+'. Seerr rejects that form.
             "/api/v1/search?" + urlencode({"query": term, "page": 1}, quote_via=quote),
             timeout=SEERR_TIMEOUT,
         )
@@ -217,6 +273,7 @@ class App:
         return results
 
     def meili_ready(self):
+        """Direct Meilisearch search needs the flag, a URL, and a key."""
         return bool(
             self.settings.get("meili_search")
             and self.settings.get("meili")
@@ -224,6 +281,7 @@ class App:
         )
 
     def meili_cap(self, query):
+        """Hits to request for one search row or one item type."""
         client_limit = meili.search_limit(query, self.settings.get("meili_limit") or 800)
         type_limit = int(self.settings.get("meili_type_limit") or 20)
         return min(client_limit, max(1, type_limit))
@@ -257,6 +315,12 @@ class App:
             return None
 
     def meili_body(self, term, query, limit, filt):
+        """Keyword search body matching the Jellyfin Meilisearch plugin.
+
+        The plugin's semantic search is not used here. That plugin embeds
+        the query inside Jellyfin and sends the vector with the request.
+        This body has no vector, so Meilisearch stays on keyword ranking.
+        """
         body = {
             "q": term,
             "limit": limit,
@@ -273,12 +337,18 @@ class App:
         return body
 
     async def meili_search(self, term, query, path):
+        """Return library ids for this search, or None if Meilisearch failed.
+
+        None tells handle_search() to fall back to Jellyfin. An empty id
+        list is a successful search with no library hits.
+        """
         limit = self.meili_cap(query)
         types = meili.requested_types(path, query)
         scope = meili.scope_filter(query, types)
         if len(types) > 1:
-            # One small query per type. A single mixed query of a few hundred
-            # hits still misses the 20th movie or show when episodes rank first.
+            # One query per type, each capped on its own. A single mixed
+            # query can fill the limit with episodes and never reach the
+            # later movies or shows.
             bodies = []
             for item_type in types:
                 type_filter = f'itemType = "{item_type}"'
@@ -309,6 +379,11 @@ class App:
         return {"ids": ids_found, "total": total}
 
     async def blocked(self, tmdb_id):
+        """True only when Seerr confirms the title is blocklisted.
+
+        A timeout or any status other than 200 leaves the title eligible.
+        Search should still offer a stub if the blocklist lookup fails.
+        """
         status, _ = await self.seerr("GET", f"/api/v1/blocklist/{int(tmdb_id)}", timeout=SEERR_TIMEOUT)
         return status == 200
 
@@ -367,7 +442,12 @@ def premiere_date(details):
 
 
 def parental_rating(details):
-    """Canadian certification when Seerr has one, otherwise US, then any."""
+    """Parental rating for the details page.
+
+    Prefer the Canadian certification, then the US one, then any country
+    Seerr returned. Movie certifications come from release dates; show
+    certifications come from content ratings.
+    """
     found = {}
     for row in ((details.get("contentRatings") or {}).get("results") or []):
         rating = (row.get("rating") or "").strip()
@@ -463,11 +543,13 @@ def media_status(details):
 
 
 def season_status(details, season):
-    """Status of one season.
+    """Seerr status of one season, or None when that season is untouched.
 
-    Seerr often leaves mediaInfo.seasons empty and only marks the show
-    as processing. Falling back to that show status made every season
-    look requested when only one season had been asked for.
+    Prefer mediaInfo.seasons. When that list is empty, look at the
+    requests that name this season. The show-level status is not used:
+    Seerr marks the show processing after a single season request, and
+    treating that as the season status made every season look requested.
+    Request status 1 or 2 is reported as media status 3, processing.
     """
     info = details.get("mediaInfo") or {}
     for row in info.get("seasons") or []:
@@ -653,10 +735,10 @@ def request_status_text(details, season=None):
 
 
 def series_coming_soon(details):
-    """True when every remaining season is already requested.
+    """True when the series page should show the Coming soon state.
 
-    A show can be marked processing because one season was requested.
-    The series page should still offer Play for the seasons that are left.
+    A show can be processing because one season was requested. Play stays
+    available while any season is still requestable.
     """
     if requestable_seasons(details):
         return False
@@ -813,10 +895,12 @@ def profile_supports(profile, container, codec):
 
 
 def playback_format(profile):
-    """Pick a file the client can direct play.
+    """Choose MP4 or WebM from the client's direct-play profile.
 
-    A missing profile keeps the H.264 file. A profile that cannot play H.264
-    gets VP9, which LibreWolf and other builds without an H.264 decoder accept.
+    A missing profile keeps H.264. A profile that lists neither H.264 nor
+    VP9 also gets H.264, because that is the file most clients can play.
+    VP9 is used only when the profile can play WebM/VP9 and cannot play
+    MP4/H.264.
     """
     if not profile:
         return "mp4"
@@ -828,10 +912,11 @@ def playback_format(profile):
 
 
 def media_stream(**fields):
-    """Fields the Kotlin SDK requires on every MediaStream.
+    """One PlaybackInfo stream, including fields the Android app requires.
 
-    Jellyfin for Android deserializes PlaybackInfo with kotlinx. Missing
-    non-null fields fail the parse, and the player never requests the video.
+    Jellyfin for Android parses PlaybackInfo with kotlinx serialization.
+    A missing non-null field fails that parse. The app then shows a black
+    player and never requests the video.
     """
     stream = {
         "IsInterlaced": False,
@@ -999,11 +1084,13 @@ def _csv_set(raw):
 
 
 def wanted_types(query):
-    """Stub types this search is actually asking for.
+    """Movie and Series values this search is allowed to add as stubs.
 
-    The web client builds the Videos row with MediaTypes=Video and
-    ExcludeItemTypes=Movie, and without IncludeItemTypes. Treating a
-    missing include list as Movie+Series duplicated every suggestion there.
+    IncludeItemTypes wins when the client sends it. The Videos row sends
+    MediaTypes=Video and ExcludeItemTypes=Movie, with no include list.
+    A missing include list means Movie and Series only when the client
+    also sent no media type. Otherwise that Videos row received the same
+    stubs as the main search.
     """
     excluded = _csv_set(query.get("excludeitemtypes"))
     included = _csv_set(query.get("includeitemtypes"))
@@ -1017,6 +1104,11 @@ def wanted_types(query):
 
 
 def eligible_search(query, path):
+    """True when this search should receive Seerr stubs.
+
+    Later pages, parent-scoped searches, and searches that cannot show a
+    movie or a show are left as library results only.
+    """
     parts = [part.lower() for part in path.split("/") if part]
     items_path = parts == ["items"] or (len(parts) == 3 and parts[0] == "users" and parts[2] == "items")
     if not items_path:
@@ -1042,10 +1134,16 @@ def result_kind(row):
 
 
 async def pick_stubs(app, rows, types):
-    """Keep a few missing movies and a few missing shows.
+    """Choose Seerr rows to show, at most STUB_LIMIT movies and shows.
 
-    Seerr often ranks several shows ahead of the matching movie. A single
-    shared cap hid titles such as a movie that appears after those shows.
+    rows is Seerr page 1 only. Movies and shows have separate caps because
+    Seerr often ranks several shows above the matching movie. A shared cap
+    filled up on those shows and hid the movie.
+
+    Blocklist checks run together after the cheap filters. A title already
+    marked available is skipped here. add_stubs() also drops a TMDB id that
+    is already on a hydrated library item, which covers a library hit whose
+    Seerr status was missing.
     """
     pending = []
     for row in rows:
@@ -1086,10 +1184,13 @@ def request_user_id(request):
 
 
 async def hydrate_ids(app, request, item_ids, user_id):
-    """Ask Jellyfin for these ids. The search term stays out of that request.
+    """Load Jellyfin items for Meilisearch ids, in Meilisearch order.
 
-    Jellyfin rejects a single ids query once the URL gets too long, so
-    large result sets are fetched in chunks and put back in Meilisearch order.
+    The caller's token is forwarded, so Jellyfin drops items this user
+    cannot see. The search term is not forwarded: these ids are already
+    the search result. Chunks stay at HYDRATE_CHUNK because one long ids
+    URL makes Jellyfin return 414. A failed chunk fails the whole search
+    so handle_search() can fall back to Jellyfin.
     """
     if not item_ids:
         return []
@@ -1133,6 +1234,13 @@ async def merge_stubs(app, request, query, payload):
 
 
 def insert_kind_stubs(items, kind, stubs):
+    """Insert one kind's stubs after that kind's first STUB_INSERT_AT hits.
+
+    The web client splits the combined list into Movies and Shows. Inserting
+    at a combined index put Seerr shows ahead of the only library show when
+    movies filled the first positions. If this kind has fewer library hits
+    than STUB_INSERT_AT, its stubs are appended.
+    """
     if not stubs:
         return items
     out = []
@@ -1151,6 +1259,7 @@ def insert_kind_stubs(items, kind, stubs):
 
 
 async def add_stubs(app, request, query, payload, rows):
+    """Add Seerr stubs to a library search payload and update the total."""
     stubs = await pick_stubs(app, rows, wanted_types(query))
     items = list(payload.get("Items") or [])
     existing = {(item.get("ProviderIds") or {}).get("Tmdb") for item in items}
@@ -1165,8 +1274,6 @@ async def add_stubs(app, request, query, payload, rows):
             added.append(movie_dto(row["id"], row, server_id))
         else:
             added.append(series_dto(row["id"], row, server_id))
-    # The web client splits one result list into Movies and Shows.
-    # Insert each kind after that kind's own first library hits.
     movie_stubs = [item for item in added if item.get("Type") == "Movie"]
     series_stubs = [item for item in added if item.get("Type") == "Series"]
     items = insert_kind_stubs(items, "Movie", movie_stubs)
@@ -1195,14 +1302,20 @@ async def proxy_search(app, request):
 
 
 async def meili_search_response(app, request):
+    """Answer a search from Meilisearch, or return None to fall back.
+
+    Meilisearch and Seerr run together. User lookup runs with them unless
+    the client already sent the user id and a token. Hydration still uses
+    that token, so a forged user id cannot read another user's library.
+    """
     query = _query(request)
     term = (query.get("searchterm") or "").strip()
     if not term:
         return None
     eligible = eligible_search(query, request.path)
     user_id = request_user_id(request)
-    # The browser already sends the user id. Hydration still uses the
-    # request token, so Jellyfin remains the permission check.
+    # Skip /Users/Me when the client already sent both the user id and a
+    # token. The token is what hydration trusts.
     user_task = None
     if user_id and _token(request):
         user = {"Id": user_id}
@@ -1243,6 +1356,7 @@ async def meili_search_response(app, request):
 
 
 async def handle_search(app, request):
+    """Search entry point. Direct Meilisearch first, then the Jellyfin proxy."""
     if app.meili_ready() and meili.handles(request.path):
         response = await meili_search_response(app, request)
         if response is not None:
@@ -1390,6 +1504,7 @@ async def handle_seasons(app, request, series_id):
 
 
 async def handle_episodes(app, request, series_id):
+    """Return the one playable stub episode for this series request."""
     parsed = ids.parse(series_id)
     if not parsed or parsed[0] != ids.SERIES:
         return web.Response(status=404)
@@ -1401,9 +1516,10 @@ async def handle_episodes(app, request, series_id):
     if not details:
         return web.Response(status=404)
     server_id = app.server_id() or await server_id_lookup(app, request)
-    # One playable item only. A full episode list would let autoplay walk
-    # into another season. Series Play asks with no season and requests
-    # the whole show. Episode Play asks with startItemId and no season.
+    # One playable item only. A real episode list would let autoplay open
+    # the next season and request it. No season and no start item means
+    # series Play, which uses episode season 0 and requests the whole show.
+    # A season id, or an episode start id, selects that season only.
     if season_parsed and season_parsed[0] == ids.SEASON and season_parsed[2] == parsed[2]:
         season = season_parsed[1]
     elif start_parsed and start_parsed[0] == ids.EPISODE and start_parsed[2] == parsed[2]:
@@ -1487,7 +1603,12 @@ def play_target(item_id):
 
 
 async def submit_request(app, request, media_type, tmdb_id, season):
-    """Return a short status line. Submits at most once per title and season."""
+    """Submit if needed and return the status-video text.
+
+    Any unexpected error becomes the same failure line the client already
+    knows how to show. The exception is logged and does not escape into
+    the video response.
+    """
     try:
         return await submit_request_body(app, request, media_type, tmdb_id, season)
     except Exception:
@@ -1496,6 +1617,13 @@ async def submit_request(app, request, media_type, tmdb_id, season):
 
 
 async def submit_request_body(app, request, media_type, tmdb_id, season):
+    """Decide whether Play should request, and send that request once.
+
+    Status is checked before the user is resolved, so a title that is
+    already requested can show Coming soon even when this Jellyfin user
+    has no Seerr account. A new request needs the linked Seerr user and
+    is sent as that user, never as the API key's admin account.
+    """
     details = await app.media_details(ids.MOVIE if media_type == "movie" else ids.SERIES, tmdb_id) or {}
     existing = existing_play_message(media_type, details, season)
     if existing:
@@ -1582,7 +1710,12 @@ def play_title(details, media_type, season):
 
 
 def known_play_message(app):
-    """Status text that can be drawn before Play, or None if Play decides it."""
+    """Status text that does not depend on the Seerr request result.
+
+    Dry run and a closed gate are known when the details page opens, so
+    the video can be encoded before Play. Any other outcome is known only
+    after Play talks to Seerr.
+    """
     if app.settings["dry_run"]:
         return "Dry run. This request was not sent."
     if not requests_open(app.settings["gate"]):
@@ -1616,6 +1749,12 @@ def schedule_prewarm(app, item_id, fmt=None):
 
 
 async def handle_stream(app, request, item_id):
+    """Submit the request if needed, then return the status video.
+
+    Details are refetched so the card reflects a request that just landed.
+    A failure while drawing the card returns 503. The request itself may
+    already have been sent.
+    """
     target = play_target(item_id)
     if not target:
         return web.Response(status=404)
@@ -1683,6 +1822,7 @@ async def empty_list(_app, _request):
 
 
 async def dispatch(request):
+    """Route one client request. See the module docstring for the split."""
     app = request.app["shim"]
     path = request.path
     lower = path.lower()
@@ -1727,8 +1867,8 @@ async def dispatch(request):
             return await handle_seasons(app, request, parts[1])
         if lower_parts[2] == "episodes":
             return await handle_episodes(app, request, parts[1])
-    # Next Up is /Shows/NextUp?SeriesId=<stub>. Jellyfin ignores an unknown
-    # series id and returns the user's real Next Up row.
+    # /Shows/NextUp?SeriesId=<stub> must not be proxied. Jellyfin ignores
+    # the unknown series id and returns the user's real Next Up row.
     if request.method == "GET" and lower_parts == ["shows", "nextup"] and ids.mentions_fake(query.get("seriesid") or ""):
         return await empty_list(app, request)
 
@@ -1743,16 +1883,19 @@ async def dispatch(request):
                 return web.Response(content_type=kind)
             return await handle_stream(app, request, parts[1])
 
-    # Detail-page extras that would otherwise 404 and bounce some clients back.
+    # Unhandled stub routes 404. Some clients then leave the details page,
+    # so the extra routes those pages call return an empty success body.
     if request.method == "GET" and any(ids.is_fake(part) for part in parts):
-        # These Jellyfin routes return a bare array. An object makes the
-        # web client throw "find is not a function" and abandon the page.
+        # Ancestors, special features, local trailers, and additional parts
+        # are bare arrays in Jellyfin. The web client calls find() on them
+        # and abandons the page if the body is an object.
         if lower_parts[-1] in {
             "ancestors", "specialfeatures", "localtrailers", "additionalparts",
         }:
             return web.json_response([])
         if lower_parts[-1] == "thememedia":
-            # The web client reads ThemeSongsResult.Items and OwnerId.
+            # Theme media is an object. The web client reads OwnerId and
+            # ThemeSongsResult.Items.
             empty = {"Items": [], "TotalRecordCount": 0, "StartIndex": 0}
             owner = next((part for part in parts if ids.is_fake(part)), "")
             return web.json_response({
@@ -1779,6 +1922,7 @@ def build_app(settings, session):
 
 
 def load_settings():
+    """Read process environment. README.md documents each variable."""
     return {
         "jellyfin": os.environ.get("JELLYFIN_URL", "http://jellyfin:8096").rstrip("/"),
         "seerr": os.environ.get("SEERR_URL", "http://seerr:5055").rstrip("/"),

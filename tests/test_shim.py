@@ -1,3 +1,10 @@
+"""HTTP tests for search stubs, client response shapes, and Play.
+
+Jellyfin, Seerr, and Meilisearch are faked. The tests drive the aiohttp
+app the same way a client would, including the query shapes that caused
+stub, playback, and details-page bugs.
+"""
+
 import asyncio
 import json
 from urllib.parse import unquote

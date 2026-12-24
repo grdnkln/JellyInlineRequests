@@ -1,1 +1,1 @@
-"""Jellyfin search shim that turns a missing title into a Seerr request."""
+"""Jellyfin search shim that adds missing Seerr titles and turns Play into a request."""

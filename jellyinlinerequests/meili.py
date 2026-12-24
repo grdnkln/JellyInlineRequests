@@ -1,8 +1,17 @@
-"""Turn a Jellyfin search request into a Meilisearch query.
+"""Translate a Jellyfin search request into a Meilisearch query.
 
-The jellyfin2 index stores short item types such as Movie and Person.
-Search hits are ids. The shim asks Jellyfin for those ids afterwards,
-the same way JellySearch did, and never forwards the search term.
+The Jellyfin Meilisearch plugin owns the index. Documents use the short
+item types Jellyfin uses, such as Movie and Person. Displayed attributes
+are only id and itemType, so a hit cannot be returned to the client as-is.
+The caller hydrates those ids through Jellyfin, which also applies the
+user's library permissions.
+
+The filters here follow that plugin: include types win, exclusions apply
+only when the client named no types, and a parent id matches the indexed
+ancestor chain so a library or series search still finds nested episodes.
+
+This module does not send the query. app.meili_search does that, including
+the per-type queries used when a client asks for several item types.
 """
 
 import re
@@ -10,8 +19,8 @@ import re
 TYPE_RE = re.compile(r"^[A-Za-z]+$")
 GUID_RE = re.compile(r"^[0-9a-fA-F-]{32,36}$")
 
-# Paths whose search results are one item type even when the client
-# does not send IncludeItemTypes.
+# These routes return one item type even when the client sends no
+# IncludeItemTypes. /Items and /Search/Hints use the query string instead.
 PATH_TYPES = {
     ("persons",): ("Person",),
     ("artists",): ("MusicArtist",),
@@ -31,6 +40,7 @@ def path_parts(path):
 
 
 def handles(path):
+    """True when this service can answer the search from Meilisearch."""
     parts = path_parts(path)
     if parts in PATH_TYPES or parts in ITEM_PATHS:
         return True
@@ -61,7 +71,11 @@ def requested_types(path, query):
 
 
 def scope_filter(query, include_types):
-    """Parent, media, and exclusion filters, without the item-type clause."""
+    """Parent, media, and exclusion filters, without the item-type clause.
+
+    Mixed searches add their own itemType filter to each per-type query,
+    so the shared scope must not also pin the type.
+    """
     filters = []
     if not include_types:
         for item_type in _types(query.get("excludeitemtypes")):
@@ -79,11 +93,10 @@ def scope_filter(query, include_types):
 
 
 def build_filter(path, query):
-    """Match the jellyfin2 Meilisearch plugin filters.
+    """Full Meilisearch filter for a search that asks for one type, or none.
 
-    Include types win. Exclusions apply only when the client did not
-    ask for specific types. A parent id matches the indexed ancestor
-    chain, so a library or series search still finds nested episodes.
+    Include types win. Exclusions apply only when the client did not ask
+    for specific types. A parent id matches the indexed ancestor chain.
     """
     filters = []
     types = requested_types(path, query)
@@ -111,6 +124,7 @@ def build_filter(path, query):
 
 
 def search_limit(query, cap):
+    """Client limit, bounded by MEILI_SEARCH_LIMIT. A missing limit means 100."""
     raw = query.get("limit")
     try:
         limit = int(raw) if raw not in (None, "") else 100
@@ -130,11 +144,13 @@ def search_offset(query):
 
 
 def per_type_quota(hits, type_count, total_limit, type_limit=None):
-    """Keep one type from filling a mixed search.
+    """Keep one item type from filling a mixed hit list.
 
-    The browser asks for as many as 800 hits in one request and then
-    renders every row. A per-type cap keeps movies and shows visible
-    and stops a broad word from hydrating hundreds of episodes.
+    Mixed search no longer uses this. app.meili_search asks Meilisearch
+    once per requested type, because a quota applied after one mixed query
+    still missed later movies and shows when episodes filled the first hits.
+    The helper remains as the older post-filter, in case a caller still has
+    one combined hit list.
     """
     if type_count <= 1:
         return hits[:total_limit]
@@ -155,6 +171,10 @@ def per_type_quota(hits, type_count, total_limit, type_limit=None):
 
 
 def as_hint(item):
+    """Reshape a hydrated Jellyfin item into the Search/Hints response.
+
+    The hints route uses a flatter image and series shape than /Items.
+    """
     hint = dict(item)
     tags = hint.get("ImageTags") or {}
     if tags.get("Primary"):

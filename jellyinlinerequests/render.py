@@ -1,4 +1,18 @@
-"""Posters and the short status video."""
+"""Posters, backdrops, and the status video.
+
+Stub images are drawn here from TMDB art. The status video is one still
+frame held for VIDEO_SECONDS, encoded as H.264/AAC MP4 or VP9/Opus WebM.
+Clients fetch that file after Play; it is the only media a stub can play.
+
+Encoded files are cached under CACHE_DIR. The cache key includes
+ENCODE_VERSION, so a change to the picture or the encoder settings must
+bump that value or old clips keep being served.
+
+The closed-gate card ignores the title and the movie art, so every title
+shares one encoded clip. The hero fade is an RGB blend into the card
+color. The source PNG's alpha channel produced edge artifacts, so the
+fade does not use it.
+"""
 
 import hashlib
 import io
@@ -13,9 +27,11 @@ POSTER = (400, 600)
 BACKDROP = (1280, 720)
 VIDEO = (1920, 1080)
 VIDEO_SECONDS = 30
-# One frame covers the whole clip. The dry-run container is slow to encode
-# 30 seconds of 1080p frames, and a still card does not need more.
+# One input frame covers the whole clip. A still card does not need 30
+# seconds of distinct 1080p frames, and encoding those made Play slow.
 VIDEO_FPS = "1/30"
+# Bump when the drawn card or the ffmpeg settings change. Cached files
+# are named from this value and are not otherwise invalidated.
 ENCODE_VERSION = "compat9"
 SERVER_FULL = "Sorry! The server is full. Requests are closed until a little room opens up."
 HERO_PATH = os.path.join(os.path.dirname(__file__), "stuffed-server.png")
@@ -122,7 +138,7 @@ def poster_image(banner, art_bytes=None):
 
 
 def fade_hero_edges(hero, card=CLOSED_BG):
-    """Keep the original RGB artwork and fade the square edges into the card."""
+    """Fade the square hero into the card color using the artwork RGB only."""
     width, height = hero.size
     faded = hero.copy()
     source = hero.load()
@@ -248,6 +264,12 @@ def _encode_lock(dest):
 
 
 def video_path(cache_dir, title, lines, art_bytes=None, fmt="mp4"):
+    """Return a cached status video, encoding it when this wording is new.
+
+    A per-file lock keeps two Plays of the same card from encoding twice.
+    The finished file is renamed into place so a client never reads a
+    partial encode.
+    """
     if fmt not in ("mp4", "webm"):
         raise ValueError(f"unsupported video format: {fmt}")
     os.makedirs(cache_dir, exist_ok=True)
@@ -278,7 +300,7 @@ def video_path(cache_dir, title, lines, art_bytes=None, fmt="mp4"):
                 "-loop", "1", "-framerate", str(VIDEO_FPS), "-i", still,
             ]
             if fmt == "webm":
-                # Some browsers, including LibreWolf without an H.264 decoder, play VP9.
+                # PlaybackInfo selects this file when the client profile cannot play H.264.
                 command += [
                     "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
                     "-c:v", "libvpx-vp9", "-pix_fmt", "yuv420p", "-b:v", "0", "-crf", "36",
@@ -286,8 +308,10 @@ def video_path(cache_dir, title, lines, art_bytes=None, fmt="mp4"):
                     "-c:a", "libopus", "-b:a", "48k",
                 ]
             else:
-                # Baseline, no B-frames. Level 4.0 is required for 1080p.
-                # stillimage + a low frame rate keeps a 30-second card cheap to encode.
+                # Baseline and no B-frames keep older TV clients able to direct play.
+                # Level 4.0 is required for 1080p. stillimage plus the low frame
+                # rate keeps a 30-second card cheap to encode. faststart lets the
+                # client begin before the whole file has arrived.
                 command += [
                     "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
                     "-c:v", "libx264", "-preset", "ultrafast", "-tune", "stillimage",
