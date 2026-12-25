@@ -1,6 +1,37 @@
+(Note that this whole thing was vibe coded and intended for my own personal media server stack. It may or may not be suitable for yours)
+
 # JellyInlineRequests
 
-JellyInlineRequests is a small HTTP service that sits in front of Jellyfin. It lets a person search for a movie or show that is not in the library, open it like a normal Jellyfin item, and press Play to request it from Seerr. Native Jellyfin clients keep working. They do not need a Seerr login, a custom app, or a separate request page.
+JellyInlineRequests is a small HTTP service that sits in front of Jellyfin. It replaces Jellyfin's native search by intercepting search results when people search for movies or shows in the native Jellyfin UI, and injects suggestions from Seerr to request new content that isn't in the library.
+
+This lets a person search for a movie or show that is not in the library, open it like a normal Jellyfin item, and press "Play" and it gets requested in Seerr. Since the items are injected into the Library it works in any native Jellyfin client even non-WebUI clients like Roku or Android TV. No manipulation of the front-end HTML, no need for users to remember the Seerr URL or create a login. It imports existing Jellyfin users into Seerr that aren't present in Seerr automatically.
+
+The end result is that search results include Seerr suggestions with an offer to request the item. 
+
+
+## MeiliSearch integration / search replacement
+
+In addition to injecting Seerr requests into the results, the project also completely replaces Jellyfin's slow SQL search by querying MeiliSearch directly, replacing Jellyfin search functionality. It overrides the client's 800-item limit with much smaller 20 item search results. 
+
+This greatly speeds up search results.
+
+The container expects to be provided with an already populated and indexed MeiliSearch container. It doesn't populate MeiliSearch itself. YOu need to be running the [Shadowghost jellyfin-plugin-meilisearch plugin](https://github.com/Shadowghost/jellyfin-plugin-meilisearch) which handles the indexing, and then this container intercepts and replaces the search functionality.
+
+The container implements this search replacement in a similar way to the legacy [Dominik's JellySearch](https://gitlab.com/DomiStyle/jellysearch).
+
+This is a stop-gap measure because currently Jellyfin has a bug where the slow native SQL searches still run even when you're using a third party Search Provider, which makes the jellyfin-plugin-meilisearch plugin too slow. See [Jellyfin issue 18669](https://github.com/jellyfin/jellyfin/issues/18669). One day when this is fixed, this meilisearch interception can be removed and the container can just send search requests directly to Jellyfin upstream and insert the Seer results into it. 
+
+For now, the container handles all search functionality and completely replaces Jellyfin, but you still need the jellyfin-plugin-meilisearch plugin installed to maintain and updated the Meilisearch index on this container's behalf.
+
+## Similar alternatives
+
+Other alternative and adjacent projects that are similar or related to this one:
+
+  - [Dominik's JellySearch](https://gitlab.com/DomiStyle/jellysearch)
+  - [Shadowghost's jellyfin-plugin-meilisearch plugin](https://github.com/Shadowghost/jellyfin-plugin-meilisearch)
+  - [arnesacnussem's jellyfin-plugin-meilisearch](https://github.com/arnesacnussem/jellyfin-plugin-meilisearch)
+  - [kinggeroges12's JellyBridge](https://github.com/kinggeorges12/JellyBridge)
+
 
 ## Why it exists
 
